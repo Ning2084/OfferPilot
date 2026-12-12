@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any
 
 from offerpilot.skills.base import SkillResult
+from offerpilot.skills.gap_graph import GapGraphSkill
+from offerpilot.skills.jd_analyze import JdAnalyzeSkill
 from offerpilot.skills.resume_diagnose import ResumeDiagnoseSkill
 
 
@@ -22,8 +24,8 @@ class StubSkill:
 
 SKILL_REGISTRY: dict[str, Any] = {
     "resume_diagnose": ResumeDiagnoseSkill(),
-    "jd_analyze": StubSkill("jd_analyze", "JD 解析（预留）"),
-    "gap_graph": StubSkill("gap_graph", "差距图谱（预留）"),
+    "jd_analyze": JdAnalyzeSkill(),
+    "gap_graph": GapGraphSkill(),
     "resume_rewrite": StubSkill("resume_rewrite", "简历改写（预留）"),
     "mock_interview": StubSkill("mock_interview", "模拟面试（预留）"),
     "salary_plan": StubSkill("salary_plan", "薪资测算（预留）"),

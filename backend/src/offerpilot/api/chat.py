@@ -10,7 +10,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from offerpilot.db import get_db
 from offerpilot.graph.build import get_graph
-from offerpilot.models import Resume, SessionRecord, TraceEvent, User
+from offerpilot.models import JobDescription, Resume, SessionRecord, TraceEvent, User
 from offerpilot.schemas import ChatRequest, ChatResumeRequest
 from offerpilot.security import get_current_user
 
@@ -106,15 +106,30 @@ async def chat_stream(
         if row:
             resume_parsed = row.parsed
 
+    jd_text = body.jd_text
+    jd_parsed = None
+    if body.jd_id:
+        jd_row = db.get(JobDescription, body.jd_id)
+        if not jd_row or jd_row.user_id != user.id:
+            raise HTTPException(status_code=404, detail={"code": "E_NOT_FOUND", "message": "JD 不存在"})
+        if not jd_text:
+            jd_text = jd_row.raw_text
+        jd_parsed = jd_row.parsed
+
     state = {
         "user_id": str(user.id),
         "thread_id": thread_id,
         "user_input": body.query,
         "resume_parsed": resume_parsed,
+        "jd_text": jd_text,
+        "jd_parsed": jd_parsed,
         "messages": [{"role": "user", "content": body.query}],
         "rewrite_round": 0,
         "node_trace": [],
     }
+    if body.intent_hint == "gap_graph":
+        state["skill_name"] = "gap_graph"
+        state["intent"] = "task"
     return EventSourceResponse(_stream_graph(state, db, thread_id))
 
 

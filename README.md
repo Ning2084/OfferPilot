@@ -17,7 +17,7 @@ docker compose up -d
 ```bash
 cd backend
 uv sync
-uv run uvicorn offerpilot.main:app --reload --port 8000
+uv run uvicorn offerpilot.main:app --reload --host 127.0.0.1 --port 8011
 ```
 
 ### 3. 前端

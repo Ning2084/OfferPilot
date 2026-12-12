@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { getToken } from './api/client'
+import { GapPage } from './pages/GapPage'
+import { JdPage } from './pages/JdPage'
 import { LoginPage } from './pages/LoginPage'
 import { RegisterPage } from './pages/RegisterPage'
 import { ResumePage } from './pages/ResumePage'
@@ -29,6 +31,22 @@ export default function App() {
         element={
           <RequireAuth>
             <ResumePage />
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/jd"
+        element={
+          <RequireAuth>
+            <JdPage />
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/gap"
+        element={
+          <RequireAuth>
+            <GapPage />
           </RequireAuth>
         }
       />

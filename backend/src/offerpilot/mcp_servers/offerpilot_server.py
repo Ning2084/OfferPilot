@@ -22,6 +22,16 @@ RESOURCES = [
         "name": "raw_resume",
         "description": "简历原始解析文本路径",
     },
+    {
+        "uri_template": "jd://{user_id}/latest",
+        "name": "latest_jd",
+        "description": "当前用户最近保存的结构化 JD",
+    },
+    {
+        "uri_template": "gap://{user_id}/latest",
+        "name": "latest_gap",
+        "description": "当前用户最近一次差距图谱结果",
+    },
 ]
 
 PROMPTS = [
@@ -29,7 +39,17 @@ PROMPTS = [
         "name": "/resume_review",
         "description": "一键进入简历诊断",
         "arguments": ["resume_version"],
-    }
+    },
+    {
+        "name": "/jd_match",
+        "description": "一键进入 JD 解析与简历匹配",
+        "arguments": ["jd_text", "resume_id"],
+    },
+    {
+        "name": "/gap_plan",
+        "description": "一键生成差距补齐因果链",
+        "arguments": ["resume_id", "jd_id"],
+    },
 ]
 
 

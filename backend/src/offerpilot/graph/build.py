@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from functools import lru_cache
-
 from langgraph.graph import END, START, StateGraph
 
 from offerpilot.graph.edges import after_grade, after_route, after_tools
@@ -32,7 +30,6 @@ def _wrap_async(fn):
     return _inner
 
 
-@lru_cache
 def build_graph():
     g = StateGraph(GraphState)
     g.add_node("load_profile", _wrap_async(load_profile_node))
@@ -83,8 +80,19 @@ def build_graph():
     return g.compile()
 
 
+_GRAPH = None
+
+
 def get_graph():
-    return build_graph()
+    global _GRAPH
+    if _GRAPH is None:
+        _GRAPH = build_graph()
+    return _GRAPH
+
+
+def reset_graph() -> None:
+    global _GRAPH
+    _GRAPH = None
 
 
 def export_mermaid() -> str:

@@ -3,9 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ValidationError
 
+from offerpilot.db import SessionLocal
 from offerpilot.services.diagnose import diagnose_resume
+from offerpilot.services.gap_graph import build_gap_graph
+from offerpilot.services.jd_analyze import analyze_jd, match_resume_jd
 from offerpilot.services.parse_resume import parse_resume_file
 
 
@@ -18,6 +21,21 @@ class ParseResumeArgs(BaseModel):
 class DiagnoseArgs(BaseModel):
     parsed: dict[str, Any]
     jd_text: str | None = None
+
+
+class AnalyzeJdArgs(BaseModel):
+    raw_text: str
+
+
+class MatchResumeJdArgs(BaseModel):
+    parsed_resume: dict[str, Any]
+    parsed_jd: dict[str, Any]
+
+
+class BuildGapGraphArgs(BaseModel):
+    parsed_resume: dict[str, Any]
+    parsed_jd: dict[str, Any]
+    role_hint: str | None = None
 
 
 class ToolSpec(BaseModel):
@@ -36,6 +54,21 @@ TOOLS: dict[str, ToolSpec] = {
         name="diagnose_resume",
         description="Rule/LLM diagnose resume issues",
         args_schema=DiagnoseArgs,
+    ),
+    "analyze_jd": ToolSpec(
+        name="analyze_jd",
+        description="Parse JD text into structured must/plus/implicit/stack",
+        args_schema=AnalyzeJdArgs,
+    ),
+    "match_resume_jd": ToolSpec(
+        name="match_resume_jd",
+        description="Score resume against parsed JD with explainable breakdown",
+        args_schema=MatchResumeJdArgs,
+    ),
+    "build_gap_graph": ToolSpec(
+        name="build_gap_graph",
+        description="Build skill gap causal graph from resume and JD",
+        args_schema=BuildGapGraphArgs,
     ),
 }
 
@@ -59,4 +92,23 @@ def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "diagnose_resume":
         diag = diagnose_resume(validated.parsed, validated.jd_text)
         return {"ok": True, "result": diag.model_dump()}
+    if name == "analyze_jd":
+        return {"ok": True, "result": analyze_jd(validated.raw_text)}
+    if name == "match_resume_jd":
+        return {
+            "ok": True,
+            "result": match_resume_jd(validated.parsed_resume, validated.parsed_jd),
+        }
+    if name == "build_gap_graph":
+        db = SessionLocal()
+        try:
+            graph = build_gap_graph(
+                db,
+                validated.parsed_resume,
+                validated.parsed_jd,
+                role_hint=validated.role_hint,
+            )
+        finally:
+            db.close()
+        return {"ok": True, "result": graph}
     return {"ok": False, "error": "not_implemented"}

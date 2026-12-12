@@ -113,10 +113,53 @@ class UploadResponse(BaseModel):
     diagnosis: dict[str, Any]
 
 
+class JdCreateRequest(BaseModel):
+    raw_text: str = Field(min_length=1)
+    title: str | None = None
+    company: str | None = None
+
+
+class JdMatchRequest(BaseModel):
+    resume_id: UUID | None = None
+    jd_id: UUID | None = None
+    raw_text: str | None = None
+    title: str | None = None
+    company: str | None = None
+
+
+class JdListItem(BaseModel):
+    jd_id: UUID
+    title: str | None = None
+    company: str | None = None
+    created_at: datetime
+    low_confidence: bool = False
+    stack_count: int = 0
+
+
+class JdDetail(BaseModel):
+    jd_id: UUID
+    user_id: UUID
+    title: str | None = None
+    company: str | None = None
+    raw_text: str
+    parsed: dict[str, Any]
+    created_at: datetime
+
+
+class JdMatchResponse(BaseModel):
+    jd_id: UUID | None = None
+    resume_id: UUID
+    parsed: dict[str, Any]
+    match: dict[str, Any]
+
+
 class ChatRequest(BaseModel):
     query: str
     thread_id: str | None = None
     resume_id: UUID | None = None
+    jd_id: UUID | None = None
+    jd_text: str | None = None
+    intent_hint: str | None = None
 
 
 class ChatResumeRequest(BaseModel):

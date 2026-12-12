@@ -41,11 +41,19 @@ async def _run_one(step: dict) -> dict:
 async def execute_tools_node(state: GraphState) -> dict:
     trace = list(state.get("node_trace") or [])
     trace.append({"node": "execute_tools", "event": "start"})
-    plan = state.get("plan") or []
+    plan = list(state.get("plan") or [])
     results = []
+    latest_jd = (state.get("skill_output") or {}).get("parsed")
     for step in plan:
-        results.append(await _run_one(step))
-
+        step = dict(step)
+        if step.get("tool") == "match_resume_jd" and latest_jd:
+            args = dict(step.get("args") or {})
+            args["parsed_jd"] = latest_jd
+            step["args"] = args
+        result = await _run_one(step)
+        results.append(result)
+        if step.get("tool") == "analyze_jd" and result.get("ok"):
+            latest_jd = result.get("result")
     fatal = next((r for r in results if r.get("fatal")), None)
     error_info = {"node": "execute_tools", "type": "fatal", "msg": fatal.get("error")} if fatal else {}
     circuit_state = results[-1].get("circuit_state", "closed") if results else "closed"

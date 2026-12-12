@@ -12,6 +12,7 @@ class GraphState(TypedDict, total=False):
     user_input: str
     resume_parsed: dict[str, Any]
     jd_text: str | None
+    jd_parsed: dict[str, Any]
 
     intent: str
     skill_name: str | None
