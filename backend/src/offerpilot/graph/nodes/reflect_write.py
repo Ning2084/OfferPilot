@@ -29,7 +29,12 @@ def reflect_write_node(state: GraphState) -> dict:
     if match.get("score") is not None:
         delta["last_match_score"] = match.get("score")
     gap = skill_out.get("gap_graph") or skill_out
-    if state.get("skill_name") == "gap_graph" or gap.get("gaps"):
+    interview_plan = skill_out.get("interview_plan") or skill_out.get("output") or {}
+    if state.get("skill_name") == "mock_interview" or interview_plan.get("questions"):
+        n = len(interview_plan.get("questions") or [])
+        delta["last_interview_questions"] = n
+        summary = f"最近模拟面试：已生成 {n} 题，建议在 /interview 完成作答与复盘。"
+    elif state.get("skill_name") == "gap_graph" or gap.get("gaps"):
         top = [g.get("skill_name") or g.get("skill") for g in (gap.get("gaps") or [])[:3]]
         delta["priority_gaps"] = top
         summary = f"最近差距图谱优先补齐：{', '.join([str(x) for x in top if x])}。"

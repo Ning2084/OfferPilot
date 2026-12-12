@@ -50,6 +50,24 @@ def plan_node(state: GraphState) -> dict:
                     },
                 }
             )
+    elif skill == "mock_interview" and state.get("resume_parsed"):
+        jd_parsed = state.get("jd_parsed") or skill_out.get("parsed")
+        if not jd_parsed:
+            jd_text = state.get("jd_text") or ""
+            if jd_text.strip():
+                jd_parsed = analyze_jd(jd_text)
+            else:
+                jd_parsed = {"stack": [], "must": []}
+        plan.append(
+            {
+                "tool": "plan_mock_interview",
+                "args": {
+                    "parsed_resume": state.get("resume_parsed"),
+                    "parsed_jd": jd_parsed,
+                    "difficulty": "medium",
+                },
+            }
+        )
     return {
         "plan": plan,
         "needs_more_tools": False,

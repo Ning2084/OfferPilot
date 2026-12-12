@@ -5,6 +5,7 @@ from typing import Any
 from offerpilot.skills.base import SkillResult
 from offerpilot.skills.gap_graph import GapGraphSkill
 from offerpilot.skills.jd_analyze import JdAnalyzeSkill
+from offerpilot.skills.mock_interview import MockInterviewSkill
 from offerpilot.skills.resume_diagnose import ResumeDiagnoseSkill
 
 
@@ -27,7 +28,7 @@ SKILL_REGISTRY: dict[str, Any] = {
     "jd_analyze": JdAnalyzeSkill(),
     "gap_graph": GapGraphSkill(),
     "resume_rewrite": StubSkill("resume_rewrite", "简历改写（预留）"),
-    "mock_interview": StubSkill("mock_interview", "模拟面试（预留）"),
+    "mock_interview": MockInterviewSkill(),
     "salary_plan": StubSkill("salary_plan", "薪资测算（预留）"),
     "application_review": StubSkill("application_review", "投递复盘（预留）"),
 }

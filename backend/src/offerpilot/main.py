@@ -3,7 +3,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from offerpilot.api import auth, chat, gap, jd, meta, profile, resume
+from offerpilot.api import auth, chat, gap, interview, jd, meta, profile, resume
 from offerpilot.config import get_settings
 from offerpilot.db import SessionLocal, init_db
 from offerpilot.services.skill_graph_seed import seed_skill_graph
@@ -25,6 +25,7 @@ app.include_router(auth.router)
 app.include_router(resume.router)
 app.include_router(jd.router)
 app.include_router(gap.router)
+app.include_router(interview.router)
 app.include_router(chat.router)
 app.include_router(profile.router)
 app.include_router(meta.router)

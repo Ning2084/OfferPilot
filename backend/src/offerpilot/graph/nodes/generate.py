@@ -10,7 +10,7 @@ def generate_node(state: GraphState) -> dict:
 
     intent = state.get("intent")
     if intent == "chitchat":
-        answer = "你好，我是 OfferPilot。可做简历诊断、JD 匹配与差距图谱补齐规划。"
+        answer = "你好，我是 OfferPilot。可做简历诊断、JD 匹配、差距图谱与模拟面试。"
         return {"answer": answer, "node_trace": trace + [{"node": "generate", "event": "end"}]}
 
     skill_output = dict(state.get("skill_output") or {})
@@ -27,9 +27,12 @@ def generate_node(state: GraphState) -> dict:
             skill_output["match"] = tr.get("result")
         if tr.get("tool") == "build_gap_graph":
             skill_output["gap_graph"] = tr.get("result")
+        if tr.get("tool") == "plan_mock_interview":
+            skill_output["interview_plan"] = tr.get("result")
 
     need_skill = state.get("skill_name") and not any(
-        k in skill_output for k in ("diagnosis", "parsed", "match", "gap_graph", "nodes", "gaps")
+        k in skill_output
+        for k in ("diagnosis", "parsed", "match", "gap_graph", "nodes", "gaps", "interview_plan", "questions")
     )
     if need_skill or (
         state.get("skill_name") == "gap_graph" and "gap_graph" not in skill_output and "gaps" not in skill_output
@@ -75,6 +78,25 @@ def generate_node(state: GraphState) -> dict:
             "node_trace": trace + [{"node": "generate", "event": "end"}],
         }
 
+    # Mock interview path
+    interview_plan = skill_output.get("interview_plan") or skill_output.get("output") or skill_output
+    if state.get("skill_name") == "mock_interview" or interview_plan.get("questions"):
+        qs = interview_plan.get("questions") or []
+        lines = [
+            f"已按简历+JD 生成模拟面试题 {len(qs)} 道（规则题库，可降级运行）。",
+            "完整逐题作答与评分请打开 /interview 模块。题目预览：",
+        ]
+        for q in qs[:6]:
+            lines.append(f"{q.get('index')}. [{q.get('track')}] {q.get('q')}")
+        lines.append("提示：在模块页提交答案可触发追问与四维评分。")
+        return {
+            "answer": "\n".join(lines),
+            "skill_output": {**skill_output, "interview_plan": interview_plan},
+            "degraded": True,
+            "degraded_reason": "rule_interview",
+            "node_trace": trace + [{"node": "generate", "event": "end"}],
+        }
+
     # JD path
     if state.get("skill_name") == "jd_analyze" or skill_output.get("match"):
         parsed = skill_output.get("parsed") or (skill_output.get("output") or {}).get("parsed") or {}
@@ -115,7 +137,7 @@ def generate_node(state: GraphState) -> dict:
             "node_trace": trace + [{"node": "generate", "event": "end"}],
         }
 
-    answer = "未生成明确结果。可尝试：诊断简历 / JD 匹配 / 差距图谱。"
+    answer = "未生成明确结果。可尝试：诊断简历 / JD 匹配 / 差距图谱 / 模拟面试。"
     return {
         "answer": answer,
         "skill_output": skill_output,

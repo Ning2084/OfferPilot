@@ -9,6 +9,7 @@ from offerpilot.db import SessionLocal
 from offerpilot.services.diagnose import diagnose_resume
 from offerpilot.services.gap_graph import build_gap_graph
 from offerpilot.services.jd_analyze import analyze_jd, match_resume_jd
+from offerpilot.services.mock_interview import build_question_plan
 from offerpilot.services.parse_resume import parse_resume_file
 
 
@@ -35,6 +36,13 @@ class MatchResumeJdArgs(BaseModel):
 class BuildGapGraphArgs(BaseModel):
     parsed_resume: dict[str, Any]
     parsed_jd: dict[str, Any]
+    role_hint: str | None = None
+
+
+class PlanMockInterviewArgs(BaseModel):
+    parsed_resume: dict[str, Any]
+    parsed_jd: dict[str, Any]
+    difficulty: str = "medium"
     role_hint: str | None = None
 
 
@@ -69,6 +77,11 @@ TOOLS: dict[str, ToolSpec] = {
         name="build_gap_graph",
         description="Build skill gap causal graph from resume and JD",
         args_schema=BuildGapGraphArgs,
+    ),
+    "plan_mock_interview": ToolSpec(
+        name="plan_mock_interview",
+        description="Build customized mock interview question plan",
+        args_schema=PlanMockInterviewArgs,
     ),
 }
 
@@ -111,4 +124,19 @@ def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         finally:
             db.close()
         return {"ok": True, "result": graph}
+    if name == "plan_mock_interview":
+        plan = build_question_plan(
+            validated.parsed_resume,
+            validated.parsed_jd,
+            difficulty=validated.difficulty,
+            role_hint=validated.role_hint,
+        )
+        return {
+            "ok": True,
+            "result": {
+                "questions": [{"index": q["index"], "track": q["track"], "q": q["q"]} for q in plan],
+                "total": len(plan),
+                "degraded": True,
+            },
+        }
     return {"ok": False, "error": "not_implemented"}

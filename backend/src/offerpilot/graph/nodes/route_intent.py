@@ -18,6 +18,9 @@ def route_intent_node(state: GraphState) -> dict:
         skill_name = "gap_graph"
     elif re.search(r"你好|谢谢|哈哈|在吗", text) and len(text) < 20:
         intent = "chitchat"
+    elif re.search(r"模拟面试|面试题|开始面试|mock\s*interview|追问我|面试练习", text, re.I):
+        intent = "task"
+        skill_name = "mock_interview"
     elif re.search(r"差距|图谱|缺口|补齐|先学什么|因果|前置技能|补课", text, re.I):
         intent = "task"
         skill_name = "gap_graph"

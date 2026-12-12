@@ -32,6 +32,11 @@ RESOURCES = [
         "name": "latest_gap",
         "description": "当前用户最近一次差距图谱结果",
     },
+    {
+        "uri_template": "interview://{user_id}/latest",
+        "name": "latest_interview",
+        "description": "当前用户最近一场模拟面试",
+    },
 ]
 
 PROMPTS = [
@@ -49,6 +54,11 @@ PROMPTS = [
         "name": "/gap_plan",
         "description": "一键生成差距补齐因果链",
         "arguments": ["resume_id", "jd_id"],
+    },
+    {
+        "name": "/mock_interview",
+        "description": "一键进入模拟面试出题",
+        "arguments": ["resume_id", "jd_id", "difficulty"],
     },
 ]
 

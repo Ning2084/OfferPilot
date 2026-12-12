@@ -181,6 +181,13 @@ button, input { font: inherit; }
   margin-right: 6px;
 }
 .gap-detail p { margin: 6px 0; }
+.interview-q {
+  background: #f7faf8;
+  border-left: 3px solid var(--accent);
+  padding: 12px 14px;
+  border-radius: 8px;
+  line-height: 1.5;
+}
 
 @media (max-width: 720px) {
   .issue-list li { grid-template-columns: 1fr; }
