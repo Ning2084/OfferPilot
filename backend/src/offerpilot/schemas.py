@@ -1,0 +1,135 @@
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, EmailStr, Field
+
+
+class RegisterRequest(BaseModel):
+    email: EmailStr
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserOut(BaseModel):
+    id: UUID
+    email: EmailStr
+    username: str
+
+    model_config = {"from_attributes": True}
+
+
+class Education(BaseModel):
+    school: str | None = None
+    degree: str | None = None
+    major: str | None = None
+    start: str | None = None
+    end: str | None = None
+
+
+class Experience(BaseModel):
+    company: str | None = None
+    title: str | None = None
+    start: str | None = None
+    end: str | None = None
+    bullets: list[str] = Field(default_factory=list)
+
+
+class ProjectItem(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    stack: list[str] = Field(default_factory=list)
+    bullets: list[str] = Field(default_factory=list)
+
+
+class ResumeJSON(BaseModel):
+    user_id: str
+    version: int
+    name: str | None = None
+    target_role: str | None = None
+    years: float | None = None
+    educations: list[Education] = Field(default_factory=list)
+    experiences: list[Experience] = Field(default_factory=list)
+    projects: list[ProjectItem] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    parse_warnings: list[str] = Field(default_factory=list)
+    source_file: str = ""
+    created_at: str = ""
+
+
+Severity = Literal["high", "medium", "low"]
+
+
+class Issue(BaseModel):
+    section: str
+    item: str
+    type: str
+    detail: str
+    severity: Severity
+
+
+class Diagnosis(BaseModel):
+    ok: bool = True
+    issues: list[Issue] = Field(default_factory=list)
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    degraded: bool = False
+    degraded_reason: str | None = None
+
+
+class ResumeListItem(BaseModel):
+    resume_id: UUID
+    version: int
+    created_at: datetime
+    name: str | None = None
+    parse_warning_count: int = 0
+    issue_count: int = 0
+
+
+class ResumeDetail(BaseModel):
+    resume_id: UUID
+    user_id: UUID
+    version: int
+    source_file: str
+    parsed: dict[str, Any]
+    diagnosis: dict[str, Any]
+    created_at: datetime
+
+
+class UploadResponse(BaseModel):
+    resume_id: UUID
+    user_id: UUID
+    version: int
+    parsed: dict[str, Any]
+    diagnosis: dict[str, Any]
+
+
+class ChatRequest(BaseModel):
+    query: str
+    thread_id: str | None = None
+    resume_id: UUID | None = None
+
+
+class ChatResumeRequest(BaseModel):
+    thread_id: str
+    confirmed: bool = True
+
+
+class ProfileOut(BaseModel):
+    payload: dict[str, Any]
+    summary: str
+
+
+class HealthOut(BaseModel):
+    status: str
+    postgres: bool
+    redis: bool

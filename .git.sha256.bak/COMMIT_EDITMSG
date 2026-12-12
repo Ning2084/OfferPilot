@@ -1,0 +1,5 @@
+feat: add resume module MVP with auth, LangGraph, and frontend
+
+Deliver docs-first SPEC, FastAPI backend, and React workbench for the first vertical slice.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
