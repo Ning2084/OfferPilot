@@ -1,2 +1,0 @@
-0000000000000000000000000000000000000000000000000000000000000000 6630088c1e50332aeb3a22e8656a689bf2bffcdd2e1f174b3c3fb54b9f2f7eac unknown <ning@Ning.(none)> 1797064688 +0800	branch: Created from HEAD
-6630088c1e50332aeb3a22e8656a689bf2bffcdd2e1f174b3c3fb54b9f2f7eac 09c7de5b72b6a29cacd4cf51f4618e8c18343c4ef8607016e78dd2ae06ac049e Ning2084 <Ning2084@users.noreply.github.com> 1797064704 +0800	commit: feat: add resume module MVP with auth, LangGraph, and frontend
