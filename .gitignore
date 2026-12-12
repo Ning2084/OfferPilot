@@ -12,3 +12,5 @@ data/chroma/
 *.egg-info/
 .DS_Store
 *.log
+
+.git.sha256.bak/
