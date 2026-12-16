@@ -29,6 +29,16 @@ TECH_PATTERNS = [
     "langchain",
     "pytorch",
     "tensorflow",
+    "transformer",
+    "detr",
+    "dino",
+    "coco",
+    "visdrone",
+    "yolo",
+    "yolov8",
+    "opencv",
+    "object detection",
+    "computer vision",
     "spark",
     "flink",
     "elasticsearch",
@@ -117,29 +127,127 @@ def _extract_years(text: str) -> float | None:
     return float(m.group(1))
 
 
+def extract_job_title(raw_text: str, fallback: str = "未命名岗位") -> str:
+    """Prefer explicit 岗位/职位 line; else first non-empty line."""
+    text = (raw_text or "").strip()
+    if not text:
+        return fallback
+    m = re.search(
+        r"(?:岗位名称|职位名称|招聘岗位|岗位|职位|Position|Title)\s*[:：]\s*([^\n]{2,48})",
+        text,
+        re.I,
+    )
+    if m:
+        return re.sub(r"\s+", " ", m.group(1)).strip(" ·|-")[:48] or fallback
+    for line in text.splitlines():
+        s = line.strip().lstrip("-•*·\t ")
+        if 2 <= len(s) <= 48 and not re.match(r"^(任职|岗位要求|要求|职责|加分)", s):
+            return s[:48]
+    return fallback
+
+
+def suggest_roles_for_resume(resume: dict[str, Any]) -> list[dict[str, Any]]:
+    """Propose 2–3 target roles + requirement text from a parsed resume."""
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
+    skills = resume.get("skills") or []
+    name = resume.get("name") or ""
+    years = resume.get("years")
+    blob = {
+        "name": name,
+        "skills": skills[:30],
+        "years": years,
+        "experiences": (resume.get("experiences") or [])[:4],
+        "projects": (resume.get("projects") or [])[:3],
+        "education": resume.get("education"),
+    }
+
+    if llm_ready():
+        data = safe_chat_json(
+            system=(
+                "仅根据本份简历 JSON 推荐 1～2 个目标岗位。"
+                "输出 JSON：{\"roles\":[{\"title\":str,\"requirements\":str}]}。"
+                "title 形如「后端工程师(Python)」；requirements 只能使用简历中已出现的技能/项目关键词写任职要求，"
+                "禁止引入简历未出现的技术、框架、库或业务域；禁止参考其他岗位或历史 JD。"
+            ),
+            user=str(blob)[:8000],
+        )
+        if isinstance(data, dict) and isinstance(data.get("roles"), list):
+            out: list[dict[str, Any]] = []
+            for r in data["roles"][:3]:
+                if not isinstance(r, dict):
+                    continue
+                title = str(r.get("title") or "").strip()[:48]
+                req = str(r.get("requirements") or "").strip()
+                if title and req:
+                    out.append({"title": title, "requirements": req})
+            if out:
+                return out
+
+    # Rule fallback: one role from top skills
+    top = [str(s) for s in skills[:6] if s]
+    stack = "、".join(top) if top else "相关技术栈"
+    title = f"工程师（{top[0]}）" if top else "通用工程师"
+    req = (
+        f"岗位：{title}\n任职要求：\n"
+        f"1. 熟悉 {stack}\n"
+        f"2. 具备相关项目或业务经验"
+        + (f"\n3. 工作经验约 {years} 年" if years else "")
+    )
+    return [{"title": title, "requirements": req}]
+
+
 def analyze_jd(raw_text: str) -> dict[str, Any]:
     text = (raw_text or "").strip()
     warnings: list[str] = []
     low_confidence = len(text) < 100
     if low_confidence:
-        warnings.append("JD 文本过短（<100 字），解析置信度偏低")
-    warnings.append("使用规则解析（可无 LLM）")
+        warnings.append("岗位文本过短（<100 字），解析置信度偏低")
+
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
+    if llm_ready():
+        data = safe_chat_json(
+            system=(
+                "只解析当前这段岗位原文为 JSON："
+                '{"must":[str],"plus":[str],"implicit":[str],"stack":[str],"years":number|null}。'
+                "stack 只能是具体技术名（Python/FastAPI/PostgreSQL），禁止软技能与 Agent 泛词；"
+                "沟通/抗压/协作等放入 implicit；加分项技术只进 plus，不要并入 must/stack；"
+                "postgres 与 postgresql 只保留 PostgreSQL；禁止编造原文没有的技术。"
+            ),
+            user=text[:8000],
+        )
+        if isinstance(data, dict) and (data.get("must") or data.get("stack")):
+            raw = {
+                "must": list(data.get("must") or [])[:20],
+                "plus": list(data.get("plus") or [])[:12],
+                "implicit": list(data.get("implicit") or [])[:8],
+                "stack": list(data.get("stack") or [])[:16],
+                "years": data.get("years"),
+                "low_confidence": low_confidence,
+                "warnings": warnings,
+                "degraded": False,
+            }
+            cleaned = _clean_jd_fields(raw)
+            return {k: v for k, v in cleaned.items() if not str(k).startswith("_")}
+
+    warnings.append("使用规则解析（未配置或 DeepSeek 调用失败）")
 
     sections = _split_sections(text)
     must = _bullets(sections.get("must") or "") or _bullets(sections.get("general") or text)[:12]
     plus = _bullets(sections.get("plus") or "")
-    stack = _extract_stack(text)
+    # 技术栈只从必备要求段抽取，避免把加分项 LangGraph 等算进必备
+    stack = _extract_stack(sections.get("must") or sections.get("general") or text)
     years = _extract_years(text)
     implicit = []
     for pat, msg in IMPLICIT_MAP:
         if re.search(pat, text, re.I):
             implicit.append(msg)
 
-    # if must empty, derive from stack lines
     if not must and stack:
         must = [f"熟悉 {s}" for s in stack[:8]]
 
-    return {
+    raw = {
         "must": must,
         "plus": plus,
         "implicit": implicit,
@@ -148,28 +256,195 @@ def analyze_jd(raw_text: str) -> dict[str, Any]:
         "low_confidence": low_confidence,
         "warnings": warnings,
     }
+    cleaned = _clean_jd_fields(raw)
+    return {k: v for k, v in cleaned.items() if not str(k).startswith("_")}
+
+
+SOFT_SKILL_RE = re.compile(
+    r"抗压|压力|沟通|协作|表达|团队合作|责任心|自驱|主人翁|学习能力|逻辑思维|"
+    r"承压|加班|沟通协作|软技能|责任心强|积极主动|抗压能力",
+    re.I,
+)
+
+TECH_ALIAS = {
+    "postgres": "postgresql",
+    "postgresql": "postgresql",
+    "k8s": "kubernetes",
+    "kubernetes": "kubernetes",
+    "js": "javascript",
+    "ts": "typescript",
+    "golang": "go",
+    "go": "go",
+    "fastapi": "fastapi",
+    "fast api": "fastapi",
+    "pytorch": "pytorch",
+    "tf": "tensorflow",
+}
 
 
 def _norm_skill(s: str) -> str:
-    return re.sub(r"[\s\-_/]+", "", s.lower())
+    raw = re.sub(r"[\s\-_/]+", "", (s or "").lower())
+    return TECH_ALIAS.get(raw, raw)
+
+
+def _is_soft_skill(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    # 纯软技能 / 无技术词的软性表述
+    has_tech = any(t in s.lower() for t in TECH_PATTERNS)
+    if SOFT_SKILL_RE.search(s) and not has_tech:
+        return True
+    if re.fullmatch(r".{0,6}(沟通|协作|抗压|承压).{0,12}", s):
+        return True
+    return False
+
+
+def _display_tech(canon: str) -> str:
+    labels = {
+        "postgresql": "PostgreSQL",
+        "fastapi": "FastAPI",
+        "python": "Python",
+        "redis": "Redis",
+        "docker": "Docker",
+        "linux": "Linux",
+        "kubernetes": "Kubernetes",
+        "javascript": "JavaScript",
+        "typescript": "TypeScript",
+        "langgraph": "LangGraph",
+        "langchain": "LangChain",
+        "go": "Golang",
+    }
+    return labels.get(canon, canon[:1].upper() + canon[1:] if canon else canon)
+
+
+def _extract_tech_tokens(text: str) -> list[str]:
+    """Only concrete tech tokens; never whole soft-skill sentences."""
+    if _is_soft_skill(text):
+        return []
+    low = str(text).lower()
+    found: list[str] = []
+    for t in TECH_PATTERNS:
+        if t in low:
+            found.append(_norm_skill(t))
+    # short bare skill labels
+    if isinstance(text, str) and len(text) <= 24 and re.fullmatch(r"[A-Za-z][A-Za-z0-9\+#\.]{1,22}", text.strip()):
+        found.append(_norm_skill(text.strip()))
+    return list(dict.fromkeys([x for x in found if x and not _is_soft_skill(x)]))
+
+
+_BLOCKED_STACK_TOKENS = {"agent", "agents", "llm", "ai", "ml"}
+
+
+def _clean_jd_fields(jd: dict[str, Any]) -> dict[str, Any]:
+    """Normalize analyze output: soft skills out of stack/must; 加分项技术不进必备栈."""
+    must_raw = [str(x).strip() for x in (jd.get("must") or []) if str(x).strip()]
+    plus_raw = [str(x).strip() for x in (jd.get("plus") or []) if str(x).strip()]
+    stack_raw = [str(x).strip() for x in (jd.get("stack") or []) if str(x).strip()]
+    implicit = [str(x).strip() for x in (jd.get("implicit") or []) if str(x).strip()]
+
+    def _years_only(text: str) -> bool:
+        if _extract_tech_tokens(text):
+            return False
+        return bool(re.search(r"\d+\s*[-–~到]?\s*\d*\s*年|\d+\+?\s*years?", text, re.I))
+
+    must_hard: list[str] = []
+    for m in must_raw:
+        if _is_soft_skill(m):
+            if m not in implicit:
+                implicit.append(m[:80])
+            continue
+        if _years_only(m):
+            continue
+        must_hard.append(m)
+
+    must_tech: list[str] = []
+    for m in must_hard:
+        for tok in _extract_tech_tokens(m):
+            if tok in _BLOCKED_STACK_TOKENS:
+                continue
+            if tok not in must_tech:
+                must_tech.append(tok)
+
+    plus_tech: set[str] = set()
+    for p in plus_raw:
+        for tok in _extract_tech_tokens(p):
+            plus_tech.add(tok)
+
+    stack_canon: list[str] = []
+    for s in stack_raw:
+        if _is_soft_skill(s):
+            continue
+        for tok in _extract_tech_tokens(s) or ([_norm_skill(s)] if len(s) < 24 else []):
+            if not tok or tok in _BLOCKED_STACK_TOKENS or _is_soft_skill(tok):
+                continue
+            # 仅出现在加分项、未出现在必备中的技术，不进入必备 stack
+            if tok in plus_tech and tok not in must_tech:
+                continue
+            if tok not in stack_canon:
+                stack_canon.append(tok)
+
+    # 必备技术以 must 为准；若 must 抽到技术则覆盖 stack
+    if must_tech:
+        stack_canon = list(must_tech)
+
+    stack_display = [_display_tech(t) for t in stack_canon]
+    return {
+        **jd,
+        "must": must_hard[:20],
+        "plus": plus_raw[:12],
+        "implicit": implicit[:8],
+        "stack": stack_display[:16],
+        # Persist for gap_graph / tools (underscore keys used to be stripped by analyze_jd)
+        "stack_canon": stack_canon[:16],
+        "_stack_canon": stack_canon[:16],
+    }
+
+
+def _resume_skill_set(resume: dict[str, Any]) -> set[str]:
+    skills = [_norm_skill(x) for x in (resume.get("skills") or []) if x]
+    blob = " ".join(
+        [str(x) for x in (resume.get("skills") or [])]
+        + [b for e in (resume.get("experiences") or []) for b in (e.get("bullets") or [])]
+        + [b for p in (resume.get("projects") or []) for b in (p.get("bullets") or [])]
+    ).lower()
+    for t in TECH_PATTERNS:
+        if t in blob:
+            skills.append(_norm_skill(t))
+    return set(skills)
+
+
+def _tech_covered(canon: str, skill_set: set[str], blob: str) -> bool:
+    if any(canon in s or s in canon for s in skill_set):
+        return True
+    # alias text forms
+    aliases = [canon]
+    if canon == "postgresql":
+        aliases += ["postgres", "postgresql", "pg"]
+    return any(a in blob for a in aliases)
 
 
 def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any]:
-    skills = [_norm_skill(x) for x in (resume.get("skills") or []) if x]
-    skill_set = set(skills)
-    target = []
-    for x in (jd.get("stack") or []) + (jd.get("must") or []):
-        # extract tech-like tokens from must lines
-        if isinstance(x, str) and len(x) < 40:
-            target.append(_norm_skill(x))
-        for t in TECH_PATTERNS:
-            if t in str(x).lower():
-                target.append(_norm_skill(t))
-    target = list(dict.fromkeys([t for t in target if t]))
-    hit = [t for t in target if any(t in s or s in t for s in skill_set)]
+    """Score current resume vs this JD only. Soft skills / 加分项不计入技术缺口。"""
+    cleaned = _clean_jd_fields(jd)
+    skill_set = _resume_skill_set(resume)
+    blob = " ".join(
+        [str(x) for x in (resume.get("skills") or [])]
+        + [b for e in (resume.get("experiences") or []) for b in (e.get("bullets") or [])]
+        + [b for p in (resume.get("projects") or []) for b in (p.get("bullets") or [])]
+    ).lower()
+
+    # 必备技术栈：仅 stack + must 中的技术词；加分项(plus)不进入 target
+    target = list(cleaned.get("_stack_canon") or [])
+    if not target:
+        for m in cleaned.get("must") or []:
+            target.extend(_extract_tech_tokens(str(m)))
+        target = list(dict.fromkeys(target))
+
+    hit = [t for t in target if _tech_covered(t, skill_set, blob)]
     skill_score = (len(hit) / len(target)) if target else 0.5
 
-    jd_years = jd.get("years")
+    jd_years = cleaned.get("years")
     resume_years = resume.get("years")
     if jd_years is None or resume_years is None:
         years_score = 0.6
@@ -177,14 +452,14 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
         diff = abs(float(resume_years) - float(jd_years))
         years_score = max(0.0, 1.0 - diff / 5.0)
 
-    blob = " ".join(
-        (resume.get("skills") or [])
-        + [b for e in (resume.get("experiences") or []) for b in (e.get("bullets") or [])]
-        + [b for p in (resume.get("projects") or []) for b in (p.get("bullets") or [])]
-    ).lower()
-    must_items = [str(m) for m in (jd.get("must") or [])][:20]
+    must_items = [str(m) for m in (cleaned.get("must") or []) if not _is_soft_skill(str(m))][:20]
     kw_hit = 0
     for m in must_items:
+        techs = _extract_tech_tokens(m)
+        if techs:
+            if any(_tech_covered(t, skill_set, blob) for t in techs):
+                kw_hit += 1
+            continue
         tokens = re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,20}|[\u4e00-\u9fff]{2,8}", m)
         if any(tok.lower() in blob for tok in tokens[:4]):
             kw_hit += 1
@@ -193,48 +468,100 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
     score = round(100 * (0.5 * skill_score + 0.2 * years_score + 0.3 * keyword_score))
     gaps: list[dict[str, str]] = []
     for t in target:
-        if not any(t in s or s in t for s in skill_set):
-            gaps.append(
-                {
-                    "type": "missing_stack",
-                    "item": t,
-                    "detail": f"JD 要求相关技能未在简历 skills 中明确覆盖: {t}",
-                }
-            )
-    for m in must_items:
-        tokens = re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,20}|[\u4e00-\u9fff]{2,8}", m)
-        if tokens and not any(tok.lower() in blob for tok in tokens[:4]):
-            gaps.append(
-                {
-                    "type": "missing_must",
-                    "item": m[:80],
-                    "detail": "任职要求在经历/项目描述中命中较弱",
-                }
-            )
-    # dedupe by item
-    seen = set()
-    uniq = []
-    for g in gaps:
-        if g["item"] in seen:
+        if _tech_covered(t, skill_set, blob):
             continue
-        seen.add(g["item"])
+        label = _display_tech(t)
+        gaps.append(
+            {
+                "type": "missing_stack",
+                "item": label,
+                "detail": f"简历未明确覆盖技术「{label}」，建议在技能栏或项目中补充。",
+            }
+        )
+
+    for m in must_items:
+        techs = _extract_tech_tokens(m)
+        if techs:
+            if any(_tech_covered(t, skill_set, blob) for t in techs):
+                continue
+        else:
+            tokens = re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,20}|[\u4e00-\u9fff]{2,8}", m)
+            if not tokens or any(tok.lower() in blob for tok in tokens[:4]):
+                continue
+        # 避免与已有 stack 缺口重复
+        if techs and all(_display_tech(t) in {g["item"] for g in gaps} for t in techs):
+            continue
+        gaps.append(
+            {
+                "type": "missing_must",
+                "item": m[:80],
+                "detail": "该任职要求在经历/项目描述中命中较弱，建议补充对应项目证据。",
+            }
+        )
+
+    seen: set[str] = set()
+    uniq: list[dict[str, str]] = []
+    for g in gaps:
+        key = _norm_skill(g["item"])
+        if key in seen:
+            continue
+        seen.add(key)
         uniq.append(g)
-    if skill_score < 0.5:
+
+    if target and skill_score < 0.5:
         uniq.insert(
             0,
             {
                 "type": "weak_coverage",
                 "item": "skill_coverage",
-                "detail": f"技能覆盖率偏低（{skill_score:.0%}）",
+                "detail": f"必备技术覆盖率偏低（{skill_score:.0%}），优先补齐上方技术栈缺口。",
             },
         )
 
-    return {
+    # 写回清洗后的字段，便于前端展示
+    jd.clear()
+    jd.update({k: v for k, v in cleaned.items() if not k.startswith("_")})
+
+    out: dict[str, Any] = {
         "score": score,
         "breakdown": {
             "skill": round(skill_score, 3),
             "years": round(years_score, 3),
             "keyword": round(keyword_score, 3),
         },
-        "gaps": uniq[:30],
+        "gaps": uniq[:20],
+        "provider": "rules",
     }
+
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
+    if llm_ready() and uniq:
+        polished = safe_chat_json(
+            system=(
+                "用中文改写 gap.detail，保持 type/item 不变；不要把软技能写成技术缺口；"
+                "不要引入列表外技术。"
+                '输出 JSON：{"gaps":[{"type":str,"item":str,"detail":str}]}，条数与输入一致。'
+            ),
+            user=str({"score": score, "gaps": uniq[:12]})[:6000],
+        )
+        if isinstance(polished, dict) and isinstance(polished.get("gaps"), list) and polished["gaps"]:
+            refined = []
+            for g in polished["gaps"][:20]:
+                if not isinstance(g, dict):
+                    continue
+                item = str(g.get("item") or "")[:120]
+                if _is_soft_skill(item):
+                    continue
+                from offerpilot.services.plain_text import to_chat_plain
+
+                refined.append(
+                    {
+                        "type": str(g.get("type") or "gap"),
+                        "item": item,
+                        "detail": to_chat_plain(str(g.get("detail") or ""))[:240],
+                    }
+                )
+            if refined:
+                out["gaps"] = refined
+                out["provider"] = "rules+llm"
+    return out

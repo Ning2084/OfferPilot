@@ -1,13 +1,19 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, getToken } from '../api/client'
+import { api } from '../api/client'
+import { ModuleConsole } from '../components/ModuleConsole'
+import { displayJobTitle } from '../lib/jobTitle'
+import { resumeDisplayName } from '../lib/resumeLabel'
+import { getActiveResumeId, getSelectedJdId, setSelectedJdId } from '../lib/sessionContext'
+import { useWorkspace } from '../lib/useWorkspace'
 import type { ResumeListItem } from '../types'
 
 type JdListItem = {
   jd_id: string
   title?: string | null
   stack_count: number
+  match_score?: number | null
 }
 
 type Scores = {
@@ -63,6 +69,14 @@ type InterviewListItem = {
   total: number
 }
 
+const STEPS = [
+  { id: 'prepare', label: '准备' },
+  { id: 'question', label: '出题' },
+  { id: 'followup', label: '追问' },
+  { id: 'score', label: '评分' },
+  { id: 'review', label: '复盘' },
+]
+
 export function InterviewPage() {
   const qc = useQueryClient()
   const [resumeId, setResumeId] = useState('')
@@ -70,11 +84,9 @@ export function InterviewPage() {
   const [difficulty, setDifficulty] = useState('medium')
   const [session, setSession] = useState<InterviewSession | null>(null)
   const [answer, setAnswer] = useState('')
-  const [chatInput, setChatInput] = useState('开始模拟面试，按我的简历和 JD 出题')
-  const [chatLog, setChatLog] = useState<string[]>([])
-  const [trace, setTrace] = useState<string[]>([])
-  const [streaming, setStreaming] = useState(false)
+  const [degradedReason, setDegradedReason] = useState<string | null>(null)
 
+  const workspace = useWorkspace()
   const resumes = useQuery({
     queryKey: ['resumes'],
     queryFn: () => api<ResumeListItem[]>('/api/resume'),
@@ -88,8 +100,35 @@ export function InterviewPage() {
     queryFn: () => api<InterviewListItem[]>('/api/interview'),
   })
 
-  const activeResumeId = resumeId || resumes.data?.[0]?.resume_id || ''
-  const activeJdId = jdId || jds.data?.[0]?.jd_id || ''
+  const resumeReady = !!workspace.data?.gates.has_resume
+  const matchReady = !!workspace.data?.gates.has_match
+  const activatedResumeId = workspace.data?.resume?.resume_id || getActiveResumeId() || ''
+  const activeResumeId = resumeId || activatedResumeId || ''
+  const matchJdId = getSelectedJdId() || workspace.data?.jobs?.[0]?.jd_id || ''
+  const activeJdId = jdId || matchJdId || ''
+  const jobOptions = workspace.data?.jobs?.length
+    ? workspace.data.jobs.map((j) => ({
+        jd_id: j.jd_id,
+        title: j.title,
+        stack_count: 0,
+        match_score: j.match_score,
+      }))
+    : jds.data || []
+
+  const deleteMut = useMutation({
+    mutationFn: (id: string) => api(`/api/interview/${id}`, { method: 'DELETE' }),
+    onSuccess: (_data, id) => {
+      if (session?.interview_id === id) setSession(null)
+      qc.invalidateQueries({ queryKey: ['interviews'] })
+    },
+  })
+  const clearAllMut = useMutation({
+    mutationFn: () => api<{ deleted_count?: number }>('/api/interview', { method: 'DELETE' }),
+    onSuccess: () => {
+      setSession(null)
+      qc.invalidateQueries({ queryKey: ['interviews'] })
+    },
+  })
 
   const startMut = useMutation({
     mutationFn: () =>
@@ -104,6 +143,7 @@ export function InterviewPage() {
     onSuccess: (data) => {
       setSession(data)
       setAnswer('')
+      if (data.degraded) setDegradedReason('出题使用了规则题库（可配置 DeepSeek 增强）')
       qc.invalidateQueries({ queryKey: ['interviews'] })
     },
   })
@@ -117,6 +157,7 @@ export function InterviewPage() {
     onSuccess: (data) => {
       setSession(data)
       setAnswer('')
+      if (data.degraded) setDegradedReason('评分降级：规则打分')
     },
   })
 
@@ -133,79 +174,59 @@ export function InterviewPage() {
     },
   })
 
-  async function runChat() {
-    setStreaming(true)
-    setTrace([])
-    setChatLog((prev) => [...prev, `你：${chatInput}`])
-    try {
-      const res = await fetch('/api/chat/stream', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${getToken()}`,
-        },
-        body: JSON.stringify({
-          query: chatInput,
-          resume_id: activeResumeId || null,
-          jd_id: activeJdId || null,
-        }),
-      })
-      if (!res.ok || !res.body) throw new Error('对话失败')
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let reply = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const chunks = buffer.split('\n\n')
-        buffer = chunks.pop() || ''
-        for (const chunk of chunks) {
-          const lines = chunk.split('\n')
-          let event = 'message'
-          let data = ''
-          for (const line of lines) {
-            if (line.startsWith('event:')) event = line.slice(6).trim()
-            if (line.startsWith('data:')) data += line.slice(5).trim()
-          }
-          if (!data) continue
-          try {
-            const payload = JSON.parse(data)
-            if (event === 'node_start') setTrace((t) => [...t, `→ ${payload.node}`])
-            if (event === 'token') reply += payload.text || ''
-            if (event === 'done' && payload.answer) reply = payload.answer
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      setChatLog((prev) => [...prev, `Agent：${reply || '（无内容）'}`])
-    } catch (err) {
-      setChatLog((prev) => [...prev, `错误：${err instanceof Error ? err.message : '失败'}`])
-    } finally {
-      setStreaming(false)
-    }
-  }
-
   const finished = session?.status === 'finished' || session?.phase === 'finished_questions'
   const prompt = session?.awaiting_followup ? session.followup : session?.question
 
-  return (
-    <div className="page">
-      <header className="topbar">
-        <Link to="/">← 工作台</Link>
-        <strong>模拟面试</strong>
-      </header>
+  let activeStep = 'prepare'
+  if (session?.status === 'finished') activeStep = 'review'
+  else if (session?.last_scores) activeStep = 'score'
+  else if (session?.awaiting_followup) activeStep = 'followup'
+  else if (session) activeStep = 'question'
 
-      {!resumes.data?.length && (
+  const doneSteps = [
+    ...(session ? ['prepare', 'question'] : []),
+    ...(session?.awaiting_followup || session?.last_scores ? ['followup'] : []),
+    ...(session?.last_scores ? ['score'] : []),
+    ...(session?.status === 'finished' ? ['review'] : []),
+  ]
+
+  const ctxResumeId = session ? String(session.resume_id || activeResumeId || '') : ''
+  const ctxJdId = session ? String(session.jd_id || activeJdId || '') : ''
+  const resumeRow = (resumes.data || []).find((r) => r.resume_id === ctxResumeId)
+  const ctxResume = resumeRow ? resumeDisplayName(resumeRow) : ''
+  const jdRow = jobOptions.find((j) => j.jd_id === ctxJdId)
+  const ctxJd = jdRow ? displayJobTitle(jdRow.title) : ''
+  const diffLabel =
+    difficulty === 'easy' ? '简单' : difficulty === 'hard' ? '困难' : '中等'
+
+  return (
+    <ModuleConsole
+      className="module-page"
+      title="模拟面试"
+      steps={STEPS}
+      activeStepId={activeStep}
+      doneStepIds={doneSteps}
+      degradedReason={degradedReason}
+      hideChat
+      contextLines={
+        session
+          ? [
+              `简历：${ctxResume || '当前简历'}`,
+              `岗位：${ctxJd || '当前岗位'}`,
+              `进度：${session.current_index + 1}/${session.total_questions}`,
+              `难度：${diffLabel}`,
+            ]
+          : ['简历：', '岗位：', '进度：尚未开始', `难度：${diffLabel}`]
+      }
+    >
+      {!resumeReady && (
         <div className="warn">
-          尚未上传简历。请先前往 <Link to="/resume">简历分析</Link>。
+          请先完成 <Link to="/resume">简历分析</Link> 上传并解析简历。
         </div>
       )}
-      {!jds.data?.length && (
+      {resumeReady && !matchReady && (
         <div className="warn">
-          尚未保存 JD。请先前往 <Link to="/jd">JD 匹配</Link>。
+          请先完成 <Link to="/jd">岗位匹配</Link>，有匹配岗位后方可开始面试。
         </div>
       )}
 
@@ -217,17 +238,24 @@ export function InterviewPage() {
             <select value={activeResumeId} onChange={(e) => setResumeId(e.target.value)}>
               {(resumes.data || []).map((r) => (
                 <option key={r.resume_id} value={r.resume_id}>
-                  v{r.version} {r.name || ''}
+                  {resumeDisplayName(r)}
                 </option>
               ))}
             </select>
           </label>
           <label>
-            JD
-            <select value={activeJdId} onChange={(e) => setJdId(e.target.value)}>
-              {(jds.data || []).map((j) => (
+            岗位
+            <select
+              value={activeJdId}
+              onChange={(e) => {
+                setJdId(e.target.value)
+                setSelectedJdId(e.target.value || null)
+              }}
+            >
+              {jobOptions.map((j) => (
                 <option key={j.jd_id} value={j.jd_id}>
-                  {(j.title || 'JD').slice(0, 24)} · 栈{j.stack_count}
+                  {displayJobTitle(j.title)}
+                  {'match_score' in j && j.match_score != null ? ` · ${j.match_score}分` : ''}
                 </option>
               ))}
             </select>
@@ -242,10 +270,10 @@ export function InterviewPage() {
           </label>
         </div>
         <div className="row-between" style={{ marginTop: 12 }}>
-          <span className="muted">规则题库 + 四维评分（无 LLM 可跑）</span>
+          <span className="muted">建议完整作答，便于生成更有用的复盘</span>
           <button
             type="button"
-            disabled={startMut.isPending || !activeResumeId || !activeJdId}
+            disabled={startMut.isPending || !resumeReady || !matchReady || !activeJdId}
             onClick={() => startMut.mutate()}
           >
             {startMut.isPending ? '准备中…' : '开始面试'}
@@ -358,44 +386,76 @@ export function InterviewPage() {
       )}
 
       <section className="panel">
-        <h2>历史面试</h2>
-        {!history.data?.length && <p className="muted">暂无记录。</p>}
-        <div className="version-row">
-          {(history.data || []).map((item) => (
+        <div className="row-between">
+          <h2>历史面试</h2>
+          {(history.data?.length || 0) > 0 ? (
             <button
-              key={item.interview_id}
               type="button"
-              onClick={async () => {
-                const detail = await api<InterviewSession>(`/api/interview/${item.interview_id}`)
-                setSession(detail)
+              className="resume-nav-btn ghost"
+              disabled={clearAllMut.isPending}
+              onClick={() => {
+                if (window.confirm('确认清空全部历史面试？')) clearAllMut.mutate()
               }}
             >
-              {item.difficulty} · {item.status} · {item.answered}/{item.total}
-              {item.overall != null ? ` · ${item.overall}` : ''}
+              {clearAllMut.isPending ? '清空中…' : '清空全部'}
             </button>
-          ))}
+          ) : null}
         </div>
+        {!history.data?.length ? (
+          <p className="muted">暂无记录。</p>
+        ) : (
+          <ul className="match-recent-list" style={{ marginTop: 10 }}>
+            {(history.data || []).map((item) => {
+              const diffLabel =
+                item.difficulty === 'easy' ? '简单' : item.difficulty === 'hard' ? '困难' : '中等'
+              const statusLabel = item.status === 'finished' ? '已结束' : '进行中'
+              const score =
+                item.overall != null && item.overall !== undefined ? `综合 ${item.overall}` : '未评分'
+              return (
+                <li key={item.interview_id} className="interview-hist-row">
+                  <button
+                    type="button"
+                    className="match-hist-btn"
+                    onClick={async () => {
+                      const detail = await api<InterviewSession>(
+                        `/api/interview/${item.interview_id}`,
+                      )
+                      setSession(detail)
+                    }}
+                  >
+                    <span className="match-hist-line1">
+                      <strong>
+                        {diffLabel} · {statusLabel}
+                      </strong>
+                      <em>
+                        已答 {item.answered}/{item.total}
+                      </em>
+                    </span>
+                    <span className="match-hist-line2">
+                      {score}
+                      {item.created_at ? ` · ${new Date(item.created_at).toLocaleString()}` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="resume-nav-btn ghost interview-hist-del"
+                    disabled={deleteMut.isPending}
+                    title="删除此记录"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      if (window.confirm('确认删除这条面试记录？')) {
+                        deleteMut.mutate(item.interview_id)
+                      }
+                    }}
+                  >
+                    删除
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </section>
-
-      <section className="panel chat-panel">
-        <h2>面试对话（LangGraph / mock_interview）</h2>
-        <div className="chat-log">
-          {chatLog.map((line, i) => (
-            <div key={i}>{line}</div>
-          ))}
-        </div>
-        <div className="trace">{trace.join('  ')}</div>
-        <div className="composer">
-          <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} />
-          <button
-            type="button"
-            onClick={runChat}
-            disabled={streaming || !activeResumeId}
-          >
-            {streaming ? '运行中…' : '发送'}
-          </button>
-        </div>
-      </section>
-    </div>
+    </ModuleConsole>
   )
 }

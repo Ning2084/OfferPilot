@@ -56,11 +56,17 @@ class ResumeJSON(BaseModel):
     user_id: str
     version: int
     name: str | None = None
+    age: int | None = None
+    gender: str | None = None
+    phone: str | None = None
+    email: str | None = None
     target_role: str | None = None
     years: float | None = None
     educations: list[Education] = Field(default_factory=list)
     experiences: list[Experience] = Field(default_factory=list)
+    internships: list[Experience] = Field(default_factory=list)
     projects: list[ProjectItem] = Field(default_factory=list)
+    awards: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     parse_warnings: list[str] = Field(default_factory=list)
     source_file: str = ""
@@ -91,6 +97,10 @@ class ResumeListItem(BaseModel):
     version: int
     created_at: datetime
     name: str | None = None
+    label: str = ""
+    original_filename: str | None = None
+    age: int | None = None
+    education_summary: str | None = None
     parse_warning_count: int = 0
     issue_count: int = 0
 
@@ -134,6 +144,9 @@ class JdListItem(BaseModel):
     created_at: datetime
     low_confidence: bool = False
     stack_count: int = 0
+    match_score: float | int | None = None
+    matched_resume_id: UUID | str | None = None
+    gap_count: int = 0
 
 
 class JdDetail(BaseModel):
@@ -151,6 +164,20 @@ class JdMatchResponse(BaseModel):
     resume_id: UUID
     parsed: dict[str, Any]
     match: dict[str, Any]
+    title: str | None = None
+
+
+class JdSuggestItem(BaseModel):
+    title: str
+    jd_id: UUID | None = None
+    raw_text: str
+    parsed: dict[str, Any]
+    match: dict[str, Any]
+
+
+class JdSuggestResponse(BaseModel):
+    resume_id: UUID
+    suggestions: list[JdSuggestItem]
 
 
 class ChatRequest(BaseModel):
@@ -170,6 +197,27 @@ class ChatResumeRequest(BaseModel):
 class ProfileOut(BaseModel):
     payload: dict[str, Any]
     summary: str
+    memories: list[dict[str, Any]] = []
+
+
+class ProfilePatch(BaseModel):
+    # Legacy flat fields (still accepted; normalized into SOP 7.2)
+    target_role: str | None = None
+    salary_city: str | None = None
+    salary_ask: float | None = None
+    preference_note: str | None = None
+    target_stack: list[str] | None = None
+    # SOP §7.2
+    target_roles: list[str] | None = None
+    skills: dict[str, str] | None = None
+    years: float | None = None
+    education: dict[str, Any] | None = None
+    location_pref: list[str] | None = None
+    salary_expect: dict[str, Any] | None = None
+    constraints: list[str] | None = None
+    stage: str | None = None
+    rejected_directions: list[str] | None = None
+    pending: list[str] | None = None
 
 
 class HealthOut(BaseModel):

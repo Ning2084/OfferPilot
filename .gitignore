@@ -9,8 +9,12 @@ __pycache__/
 .ruff_cache/
 data/raw/
 data/chroma/
+data/compress_cache/
+data/pending_rewrite/
+data/eval/reports/
 *.egg-info/
 .DS_Store
 *.log
+Untitled
 
 .git.sha256.bak/

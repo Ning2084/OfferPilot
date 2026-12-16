@@ -9,24 +9,85 @@ export function setToken(token: string | null) {
   else localStorage.removeItem(TOKEN_KEY)
 }
 
-export async function api<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
+function clearSessionAndGoLogin() {
+  setToken(null)
+  if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
+    const next = encodeURIComponent(window.location.pathname + window.location.search)
+    window.location.href = `/login?next=${next}`
+  }
+}
+
+function extractErrorMessage(body: unknown, fallback: string): string {
+  if (!body || typeof body !== 'object') return fallback
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object') {
+    const d = detail as { message?: unknown; code?: unknown }
+    if (typeof d.message === 'string') return d.message
+  }
+  try {
+    return JSON.stringify(body)
+  } catch {
+    return fallback
+  }
+}
+
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+const GATEWAY_HINT =
+  '后端暂时不可用（8011）。请确认已启动：uv run uvicorn offerpilot.main:app --reload --reload-dir src --host 127.0.0.1 --port 8011'
+
+/** Retry transient proxy failures while uvicorn --reload is bouncing. */
+async function fetchWithRetry(path: string, init: RequestInit, attempts = 3): Promise<Response> {
+  let lastErr: unknown
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(path, init)
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && i < attempts - 1) {
+        await sleep(350 * (i + 1))
+        continue
+      }
+      return res
+    } catch (err) {
+      lastErr = err
+      if (i < attempts - 1) {
+        await sleep(350 * (i + 1))
+        continue
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(GATEWAY_HINT)
+}
+
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {})
   const token = getToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const res = await fetch(path, { ...options, headers })
+  let res: Response
+  try {
+    res = await fetchWithRetry(path, { ...options, headers })
+  } catch {
+    throw new Error(GATEWAY_HINT)
+  }
   if (!res.ok) {
     let message = res.statusText
     try {
       const body = await res.json()
-      message = body?.detail?.message || body?.detail || JSON.stringify(body)
+      message = extractErrorMessage(body, message)
     } catch {
       /* ignore */
+    }
+    if (res.status === 401) {
+      clearSessionAndGoLogin()
+      throw new Error(message === '无效令牌' || message === '未登录' ? '登录已失效，请重新登录' : message)
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(GATEWAY_HINT)
     }
     throw new Error(typeof message === 'string' ? message : '请求失败')
   }

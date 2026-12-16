@@ -1,16 +1,15 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
-import { api, getToken } from '../api/client'
-import type { ResumeListItem } from '../types'
+import { useMutation } from '@tanstack/react-query'
+import { api } from '../api/client'
+import { displayJobTitle } from '../lib/jobTitle'
+import { getSelectedJdId, setSelectedJdId } from '../lib/sessionContext'
+import { useWorkspace } from '../lib/useWorkspace'
 
-type JdListItem = {
-  jd_id: string
-  title?: string | null
-  company?: string | null
-  created_at: string
-  low_confidence: boolean
-  stack_count: number
+const STATUS_LABEL: Record<string, string> = {
+  have: '已有',
+  missing: '缺失',
+  prereq: '前置',
 }
 
 type GapNode = {
@@ -47,39 +46,63 @@ type GapGraphResponse = {
   match_preview?: { score?: number }
 }
 
-type LayoutNode = GapNode & { x: number; y: number }
+type LayoutNode = GapNode & { x: number; y: number; label: string; w: number }
 
-const W = 920
-const H = 420
-const STATUS_COL: Record<string, number> = { have: 0, prereq: 1, missing: 2 }
+/** Canvas grows with rows but stays one frame via meet scaling (no scroll). */
+const VIEW_W = 980
+const COL_X = { have: 150, prereq: 490, missing: 830 }
+const TOP = 52
+const BOTTOM = 28
+const MIN_ROW = 46
+const PILL_H = 28
 
-function layoutNodes(nodes: GapNode[]): LayoutNode[] {
-  const buckets: Record<string, GapNode[]> = { have: [], prereq: [], missing: [], other: [] }
-  for (const n of nodes) {
-    const key = n.status in STATUS_COL ? n.status : 'other'
-    buckets[key].push(n)
-  }
-  const colX = [140, 460, 780]
-  const out: LayoutNode[] = []
-  ;(['have', 'prereq', 'missing'] as const).forEach((status, col) => {
-    const list = buckets[status]
-    const n = Math.max(list.length, 1)
-    list.forEach((node, i) => {
-      const y = 70 + ((H - 100) * (i + 1)) / (n + 1)
-      out.push({ ...node, x: colX[col], y })
-    })
-  })
-  buckets.other.forEach((node, i) => {
-    out.push({ ...node, x: 460, y: 40 + i * 36 })
-  })
-  return out
+function shortLabel(name: string, max = 11): string {
+  const t = (name || '').trim()
+  if (t.length <= max) return t
+  return `${t.slice(0, max - 1)}…`
 }
 
-function statusColor(status: string) {
-  if (status === 'have') return '#0f6a5a'
-  if (status === 'missing') return '#b42318'
-  if (status === 'prereq') return '#9a6700'
-  return '#667085'
+function pillWidth(label: string): number {
+  // approx CJK/latin mix width
+  let units = 0
+  for (const ch of label) units += /[\u4e00-\u9fff]/.test(ch) ? 1.15 : 0.62
+  return Math.min(148, Math.max(64, Math.ceil(units * 11) + 22))
+}
+
+function layoutNodes(nodes: GapNode[]): { laid: LayoutNode[]; viewH: number } {
+  const buckets: Record<string, GapNode[]> = { have: [], prereq: [], missing: [], other: [] }
+  for (const n of nodes) {
+    if (n.status === 'have' || n.status === 'prereq' || n.status === 'missing') buckets[n.status].push(n)
+    else buckets.other.push(n)
+  }
+  if (buckets.other.length) buckets.prereq.push(...buckets.other)
+
+  const maxCol = Math.max(buckets.have.length, buckets.prereq.length, buckets.missing.length, 1)
+  const usable = Math.max(maxCol * MIN_ROW, 220)
+  const viewH = TOP + usable + BOTTOM
+
+  const out: LayoutNode[] = []
+  for (const status of ['have', 'prereq', 'missing'] as const) {
+    const list = buckets[status]
+    const x = COL_X[status]
+    const n = Math.max(list.length, 1)
+    list.forEach((node, i) => {
+      const y = TOP + (usable * (i + 0.5)) / n
+      const label = shortLabel(node.name)
+      out.push({ ...node, x, y, label, w: pillWidth(label) })
+    })
+  }
+  return { laid: out, viewH }
+}
+
+function edgePath(a: LayoutNode, b: LayoutNode, bend: number): string {
+  // connect pill edges instead of centers to reduce label/edge clash
+  const x1 = a.x + a.w / 2
+  const x2 = b.x - b.w / 2
+  const dx = x2 - x1
+  const c1x = x1 + dx * 0.35
+  const c2x = x1 + dx * 0.65
+  return `M ${x1} ${a.y} C ${c1x} ${a.y + bend}, ${c2x} ${b.y + bend}, ${x2} ${b.y}`
 }
 
 function GapSvgGraph({
@@ -93,82 +116,115 @@ function GapSvgGraph({
   selectedId: string | null
   onSelect: (id: string) => void
 }) {
-  const laid = useMemo(() => layoutNodes(nodes), [nodes])
+  const { laid, viewH } = useMemo(() => layoutNodes(nodes), [nodes])
   const byId = useMemo(() => Object.fromEntries(laid.map((n) => [n.id, n])), [laid])
 
+  const edgeDraw = useMemo(() => {
+    const pairs = new Map<string, number>()
+    return edges
+      .map((e, i) => {
+        const a = byId[e.src]
+        const b = byId[e.dst]
+        if (!a || !b) return null
+        const key = `${e.src}|${e.dst}`
+        const idx = pairs.get(key) || 0
+        pairs.set(key, idx + 1)
+        const bend = (idx % 2 === 0 ? 1 : -1) * (14 + idx * 10)
+        return { e, a, b, bend, i }
+      })
+      .filter(Boolean) as { e: GapEdge; a: LayoutNode; b: LayoutNode; bend: number; i: number }[]
+  }, [edges, byId])
+
   if (!nodes.length) {
-    return <p className="muted">暂无节点可绘制。请先确保简历与 JD 已就绪后生成图谱。</p>
+    return <p className="muted">暂无节点可绘制。请选择岗位后点击「生成图谱」。</p>
   }
 
   return (
     <div className="gap-svg-wrap">
-      <svg viewBox={`0 0 ${W} ${H}`} className="gap-svg" role="img" aria-label="技能差距关系图">
+      <svg
+        viewBox={`0 0 ${VIEW_W} ${viewH}`}
+        className="gap-svg"
+        role="img"
+        aria-label="技能差距关系图"
+        preserveAspectRatio="xMidYMid meet"
+      >
         <defs>
-          <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-            <path d="M0,0 L7,3 L0,6 Z" fill="#8a8172" />
+          <marker id="gap-arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+            <path d="M0,0 L6,3 L0,6 Z" fill="#7a8699" />
+          </marker>
+          <marker id="gap-arrow-active" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+            <path d="M0,0 L6,3 L0,6 Z" fill="#0f6e56" />
           </marker>
         </defs>
-        <text x="140" y="28" textAnchor="middle" className="gap-col-label">
+        <text x={COL_X.have} y="26" textAnchor="middle" className="gap-col-label">
           已有
         </text>
-        <text x="460" y="28" textAnchor="middle" className="gap-col-label">
+        <text x={COL_X.prereq} y="26" textAnchor="middle" className="gap-col-label">
           前置
         </text>
-        <text x="780" y="28" textAnchor="middle" className="gap-col-label">
+        <text x={COL_X.missing} y="26" textAnchor="middle" className="gap-col-label">
           缺失
         </text>
-        {edges.map((e, i) => {
-          const a = byId[e.src]
-          const b = byId[e.dst]
-          if (!a || !b) return null
-          const midX = (a.x + b.x) / 2
-          const midY = (a.y + b.y) / 2 - 12
+
+        {edgeDraw.map(({ e, a, b, bend, i }) => {
           const active = selectedId === e.src || selectedId === e.dst
+          const midX = (a.x + a.w / 2 + b.x - b.w / 2) / 2
+          const midY = (a.y + b.y) / 2 + bend * 0.45
           return (
-            <g key={`${e.src}-${e.dst}-${i}`}>
+            <g key={`${e.src}-${e.dst}-${e.rel}-${i}`}>
               <path
-                d={`M ${a.x + 52} ${a.y} C ${midX} ${a.y}, ${midX} ${b.y}, ${b.x - 52} ${b.y}`}
+                d={edgePath(a, b, bend)}
+                className={active ? 'gap-edge active' : 'gap-edge'}
                 fill="none"
-                stroke={active ? '#0f6a5a' : '#c4bba8'}
-                strokeWidth={active ? 2.5 : 1.5}
-                markerEnd="url(#arrow)"
-                opacity={selectedId && !active ? 0.25 : 1}
+                markerEnd={active ? 'url(#gap-arrow-active)' : 'url(#gap-arrow)'}
               />
-              <text x={midX} y={midY} textAnchor="middle" className="gap-edge-label" opacity={active ? 1 : 0.7}>
-                {e.rel}
-              </text>
+              {active && (
+                <text x={midX} y={midY - 2} textAnchor="middle" className="gap-edge-label">
+                  {e.rel}
+                </text>
+              )}
             </g>
           )
         })}
+
         {laid.map((n) => {
-          const active = selectedId === n.id
-          const fill = statusColor(n.status)
+          const active = n.id === selectedId
+          const fill =
+            n.status === 'have' ? '#0f6e56' : n.status === 'prereq' ? '#9a6700' : '#b42318'
+          const x = n.x - n.w / 2
+          const y = n.y - PILL_H / 2
           return (
-            <g
-              key={n.id}
-              transform={`translate(${n.x}, ${n.y})`}
-              style={{ cursor: 'pointer' }}
-              onClick={() => onSelect(n.id)}
-            >
+            <g key={n.id} style={{ cursor: 'pointer' }} onClick={() => onSelect(n.id)}>
+              {active && (
+                <rect
+                  x={x - 3}
+                  y={y - 3}
+                  width={n.w + 6}
+                  height={PILL_H + 6}
+                  rx={(PILL_H + 6) / 2}
+                  fill="none"
+                  stroke={fill}
+                  strokeWidth={2}
+                  opacity={0.35}
+                />
+              )}
               <rect
-                x={-52}
-                y={-22}
-                width={104}
-                height={44}
-                rx={10}
-                fill={active ? fill : '#fffdf8'}
-                stroke={fill}
-                strokeWidth={active ? 2.5 : 1.5}
-                opacity={selectedId && !active ? 0.45 : 1}
+                x={x}
+                y={y}
+                width={n.w}
+                height={PILL_H}
+                rx={PILL_H / 2}
+                fill={fill}
+                opacity={0.94}
               />
+              <title>{n.name}</title>
               <text
+                x={n.x}
+                y={n.y + 4}
                 textAnchor="middle"
-                y={4}
-                fill={active ? '#fff' : fill}
-                fontSize={12}
-                fontWeight={600}
+                className="gap-node-label on-pill"
               >
-                {n.name.length > 10 ? `${n.name.slice(0, 9)}…` : n.name}
+                {n.label}
               </text>
             </g>
           )
@@ -176,7 +232,7 @@ function GapSvgGraph({
       </svg>
       <div className="gap-legend">
         <span>
-          <i style={{ background: '#0f6a5a' }} /> 已有
+          <i style={{ background: '#0f6e56' }} /> 已有
         </span>
         <span>
           <i style={{ background: '#9a6700' }} /> 前置
@@ -184,38 +240,39 @@ function GapSvgGraph({
         <span>
           <i style={{ background: '#b42318' }} /> 缺失
         </span>
+        <span className="muted">文字在节点内 · 悬停看全名 · 选中显示边类型</span>
       </div>
     </div>
   )
 }
 
 export function GapPage() {
-  const [resumeId, setResumeId] = useState('')
-  const [jdId, setJdId] = useState('')
+  const workspace = useWorkspace()
+  const [jdId, setJdId] = useState(() => getSelectedJdId() || '')
   const [graph, setGraph] = useState<GapGraphResponse | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [chatInput, setChatInput] = useState('我该先学什么？请给出补齐因果链')
-  const [chatLog, setChatLog] = useState<string[]>([])
-  const [trace, setTrace] = useState<string[]>([])
-  const [streaming, setStreaming] = useState(false)
 
-  const resumes = useQuery({
-    queryKey: ['resumes'],
-    queryFn: () => api<ResumeListItem[]>('/api/resume'),
-  })
-  const jds = useQuery({
-    queryKey: ['jds'],
-    queryFn: () => api<JdListItem[]>('/api/jd'),
-  })
+  const hasResume = !!workspace.data?.gates.has_resume
+  const hasMatch = !!workspace.data?.gates.has_match
+  const canEnter = !!workspace.data?.gates.can_gap
+  const activeResumeId = workspace.data?.resume?.resume_id || ''
+  const resumeLabel = workspace.data?.resume?.label || '当前简历'
 
-  const activeResumeId = resumeId || resumes.data?.[0]?.resume_id || ''
-  const activeJdId = jdId || jds.data?.[0]?.jd_id || ''
+  const jobs = (workspace.data?.jobs || []).map((j) => ({
+    jd_id: j.jd_id,
+    title: displayJobTitle(j.title),
+    score: j.match_score,
+  }))
+
+  const activeJdId = jdId || getSelectedJdId() || jobs[0]?.jd_id || ''
+  const activeJobTitle = jobs.find((j) => j.jd_id === activeJdId)?.title || '目标岗位'
+  const canBuild = canEnter && !!activeResumeId && !!activeJdId
 
   const buildMut = useMutation({
     mutationFn: async () => {
       const qs = new URLSearchParams()
-      if (activeResumeId) qs.set('resume_id', activeResumeId)
-      if (activeJdId) qs.set('jd_id', activeJdId)
+      qs.set('resume_id', activeResumeId)
+      qs.set('jd_id', activeJdId)
       return api<GapGraphResponse>(`/api/gap-graph?${qs.toString()}`)
     },
     onSuccess: (data) => {
@@ -227,129 +284,84 @@ export function GapPage() {
   const selectedGap = graph?.gaps.find((g) => g.skill === selectedId)
   const selectedNode = graph?.nodes.find((n) => n.id === selectedId)
 
-  async function runChat() {
-    setStreaming(true)
-    setTrace([])
-    setChatLog((prev) => [...prev, `你：${chatInput}`])
-    try {
-      const res = await fetch('/api/chat/stream', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${getToken()}`,
-        },
-        body: JSON.stringify({
-          query: chatInput,
-          resume_id: activeResumeId || null,
-          jd_id: activeJdId || null,
-          intent_hint: 'gap_graph',
-        }),
-      })
-      if (!res.ok || !res.body) throw new Error('对话失败')
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      let answer = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const chunks = buffer.split('\n\n')
-        buffer = chunks.pop() || ''
-        for (const chunk of chunks) {
-          const lines = chunk.split('\n')
-          let event = 'message'
-          let data = ''
-          for (const line of lines) {
-            if (line.startsWith('event:')) event = line.slice(6).trim()
-            if (line.startsWith('data:')) data += line.slice(5).trim()
-          }
-          if (!data) continue
-          try {
-            const payload = JSON.parse(data)
-            if (event === 'node_start') setTrace((t) => [...t, `→ ${payload.node}`])
-            if (event === 'token') answer += payload.text || ''
-            if (event === 'done' && payload.answer) answer = payload.answer
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      setChatLog((prev) => [...prev, `Agent：${answer || '（无内容）'}`])
-    } catch (err) {
-      setChatLog((prev) => [...prev, `错误：${err instanceof Error ? err.message : '失败'}`])
-    } finally {
-      setStreaming(false)
-    }
-  }
-
   return (
-    <div className="page">
-      <header className="topbar">
-        <Link to="/">← 工作台</Link>
-        <strong>差距图谱</strong>
-      </header>
+    <div className="page module-page">
+      <div className="page-head">
+        <div>
+          <h1>差距图谱</h1>
+          <p>看清先补什么技能、卡住什么角色。需先有简历与至少一次岗位匹配。</p>
+        </div>
+      </div>
 
-      {!resumes.data?.length && (
+      {!hasResume && (
         <div className="warn">
-          尚未上传简历。请先前往 <Link to="/resume">简历分析</Link>。
+          请先完成 <Link to="/resume">简历分析</Link> 上传并解析简历。
         </div>
       )}
-      {!jds.data?.length && (
+      {hasResume && !hasMatch && (
         <div className="warn">
-          尚未保存 JD。请先前往 <Link to="/jd">JD 匹配</Link> 解析并保存。
+          请先完成 <Link to="/jd">岗位匹配</Link>，匹配结果落库后即可生成差距图谱。
         </div>
       )}
 
-      <section className="panel">
-        <h2>选择上下文</h2>
-        <div className="gap-controls">
-          <label>
-            简历
-            <select value={activeResumeId} onChange={(e) => setResumeId(e.target.value)}>
-              {(resumes.data || []).map((r) => (
-                <option key={r.resume_id} value={r.resume_id}>
-                  v{r.version} {r.name || ''} · 问题 {r.issue_count}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            JD
-            <select value={activeJdId} onChange={(e) => setJdId(e.target.value)}>
-              {(jds.data || []).map((j) => (
-                <option key={j.jd_id} value={j.jd_id}>
-                  {(j.title || 'JD').slice(0, 24)} · 栈{j.stack_count}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            disabled={buildMut.isPending || !activeResumeId || !activeJdId}
-            onClick={() => buildMut.mutate()}
-          >
-            {buildMut.isPending ? '生成中…' : '生成差距图谱'}
-          </button>
-        </div>
-        {buildMut.isError && <p className="error">{(buildMut.error as Error).message}</p>}
-      </section>
+      {canEnter && (
+        <section className="panel">
+          <h2>生成条件</h2>
+          <div className="match-toolbar match-toolbar-compact">
+            <label className="match-toolbar-field match-toolbar-resume">
+              <span className="muted">当前简历</span>
+              <input value={resumeLabel} readOnly className="match-input" style={{ margin: 0 }} />
+            </label>
+            <label className="match-toolbar-field match-toolbar-resume">
+              <span className="muted">匹配岗位</span>
+              <select
+                value={activeJdId}
+                onChange={(e) => {
+                  setJdId(e.target.value)
+                  setSelectedJdId(e.target.value || null)
+                }}
+              >
+                {jobs.map((j) => (
+                  <option key={j.jd_id} value={j.jd_id}>
+                    {j.title}
+                    {j.score != null ? ` · ${j.score}分` : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="resume-nav-btn solid"
+              disabled={!canBuild || buildMut.isPending}
+              onClick={() => {
+                setGraph(null)
+                buildMut.mutate()
+              }}
+            >
+              {buildMut.isPending ? '生成中…' : '生成图谱'}
+            </button>
+          </div>
+          {buildMut.isError && <p className="error">{(buildMut.error as Error).message}</p>}
+        </section>
+      )}
 
       {graph && (
         <>
           <section className="panel">
             <div className="row-between">
-              <h2>关系图（SVG）</h2>
+              <h2>关系图 · {activeJobTitle}</h2>
               <span className="muted">
-                {graph.degraded ? '降级关键词链' : '知识边表'} · 匹配预览{' '}
-                {graph.match_preview?.score ?? '—'}
+                匹配参考分 {graph.match_preview?.score ?? '—'}
+                {graph.degraded ? ' · 降级' : ''} · {graph.nodes.length} 节点 / {graph.edges.length} 边
               </span>
             </div>
-            {(graph.warnings || []).length > 0 && (
+            {(graph.warnings || []).filter((w) => !/DeepSeek|deepseek/i.test(w)).length > 0 && (
               <div className="warn">
-                {graph.warnings.map((w) => (
-                  <div key={w}>{w}</div>
-                ))}
+                {(graph.warnings || [])
+                  .filter((w) => !/DeepSeek|deepseek/i.test(w))
+                  .map((w) => (
+                    <div key={w}>{w}</div>
+                  ))}
               </div>
             )}
             <GapSvgGraph
@@ -366,7 +378,7 @@ export function GapPage() {
               <div className="gap-detail">
                 <p>
                   <strong>{selectedNode.name}</strong>{' '}
-                  <span className="pill">{selectedNode.status}</span>
+                  <span className="pill">{STATUS_LABEL[selectedNode.status] || selectedNode.status}</span>
                 </p>
                 {selectedGap ? (
                   <>
@@ -375,8 +387,8 @@ export function GapPage() {
                     <p>补齐链：{(selectedGap.prereq_chain || []).join(' → ') || '—'}</p>
                     <ul className="issue-list">
                       {(selectedGap.fix_targets || []).map((t) => (
-                        <li key={t} style={{ gridTemplateColumns: '1fr' }}>
-                          {t}
+                        <li key={t} className="issue-item">
+                          <p className="issue-detail">{t}</p>
                         </li>
                       ))}
                     </ul>
@@ -396,38 +408,21 @@ export function GapPage() {
               {graph.gaps.map((g) => (
                 <li
                   key={g.skill}
+                  className="issue-item"
                   style={{ cursor: 'pointer' }}
                   onClick={() => setSelectedId(g.skill)}
                 >
-                  <span className="sev medium">#{g.priority}</span>
-                  <strong>{g.skill_name || g.skill}</strong>
-                  <span>{(g.prereq_chain || []).join(' → ')}</span>
+                  <div className="issue-meta">
+                    <span className="sev medium">#{g.priority}</span>
+                    <strong className="issue-type">{g.skill_name || g.skill}</strong>
+                  </div>
+                  <p className="issue-detail">{(g.prereq_chain || []).join(' → ') || '—'}</p>
                 </li>
               ))}
             </ul>
           </section>
         </>
       )}
-
-      <section className="panel chat-panel">
-        <h2>差距对话（LangGraph / gap_graph）</h2>
-        <div className="chat-log">
-          {chatLog.map((line, i) => (
-            <div key={i}>{line}</div>
-          ))}
-        </div>
-        <div className="trace">{trace.join('  ')}</div>
-        <div className="composer">
-          <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} />
-          <button
-            type="button"
-            onClick={runChat}
-            disabled={streaming || !activeResumeId || !activeJdId}
-          >
-            {streaming ? '运行中…' : '发送'}
-          </button>
-        </div>
-      </section>
     </div>
   )
 }

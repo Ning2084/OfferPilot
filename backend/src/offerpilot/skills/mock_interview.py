@@ -2,22 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from offerpilot.db import SessionLocal
-from offerpilot.services.jd_analyze import analyze_jd
-from offerpilot.services.mock_interview import build_question_plan, summarize_rounds
-from offerpilot.skills.base import SkillResult
+from offerpilot.skills.base import SkillResult, SkillSubgraph
+from offerpilot.tools.internal import run_tool
 
 
-class MockInterviewSkill:
+class MockInterviewSkill(SkillSubgraph):
     name = "mock_interview"
     description = "按 JD+简历定制出题、追问提示与复盘摘要"
 
-    def run(self, state: dict[str, Any]) -> SkillResult:
+    def execute(self, state: dict[str, Any]) -> SkillResult:
         resume = state.get("resume_parsed") or {}
-        jd = state.get("jd_parsed")
-        if not jd:
-            jd_text = state.get("jd_text") or ""
-            jd = analyze_jd(jd_text) if jd_text.strip() else {"stack": [], "must": []}
         if not resume:
             return SkillResult(
                 ok=False,
@@ -25,18 +19,55 @@ class MockInterviewSkill:
                 output={},
                 warnings=["缺少简历，请先上传"],
             )
-        plan = build_question_plan(
-            resume,
-            jd,
-            difficulty="medium",
-            role_hint=(jd.get("title") if isinstance(jd, dict) else None) or "目标岗位",
+        jd = state.get("jd_parsed")
+        evidence: list[str] = []
+        if not jd:
+            jd_text = (state.get("jd_text") or "").strip()
+            if jd_text:
+                analyzed = run_tool("analyze_jd", {"raw_text": jd_text})
+                if analyzed.get("ok"):
+                    jd = analyzed.get("result") or {"stack": [], "must": []}
+                    evidence.append("tool:analyze_jd")
+                else:
+                    jd = {"stack": [], "must": []}
+            else:
+                jd = {"stack": [], "must": []}
+
+        difficulty = str(state.get("difficulty") or "medium")
+        out = run_tool(
+            "plan_mock_interview",
+            {
+                "parsed_resume": resume,
+                "parsed_jd": jd,
+                "difficulty": difficulty,
+            },
         )
-        preview = {
-            "questions": [{"index": q["index"], "track": q["track"], "q": q["q"]} for q in plan],
-            "summary_preview": summarize_rounds([]),
-            "degraded": True,
-            "hint": "完整作答请走 /api/interview/start 会话，或在模块页逐题提交",
-        }
-        # optional: no DB write from skill alone
-        _ = SessionLocal  # keep import for future persistence hooks
-        return SkillResult(ok=True, skill_name=self.name, output=preview)
+        if not out.get("ok"):
+            return SkillResult(
+                ok=False,
+                skill_name=self.name,
+                output={},
+                warnings=[str(out.get("error") or "plan_mock_interview failed")],
+                evidence=evidence,
+            )
+        plan = out.get("result") or {}
+        evidence.append("tool:plan_mock_interview")
+        questions = plan.get("questions") or plan
+        if isinstance(questions, dict):
+            qs = questions.get("questions") or []
+            payload = {**questions, "via": "graph:skill_mock_interview"}
+        else:
+            qs = questions if isinstance(questions, list) else []
+            payload = {
+                "questions": qs,
+                "via": "graph:skill_mock_interview",
+                "degraded": bool(plan.get("degraded")),
+            }
+        if isinstance(plan, dict) and plan.get("degraded") is not None:
+            payload["degraded"] = plan.get("degraded")
+        return SkillResult(
+            ok=True,
+            skill_name=self.name,
+            output=payload,
+            evidence=evidence,
+        )

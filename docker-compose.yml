@@ -32,6 +32,20 @@ services:
       timeout: 3s
       retries: 10
 
+  # RAG vector DB (HttpClient). Prefer on Windows — local PersistentClient upsert may segfault.
+  chroma:
+    image: chromadb/chroma:1.0.0
+    container_name: offerpilot-chroma
+    ports:
+      - "8000:8000"
+    volumes:
+      - offerpilot_chroma:/chroma/chroma
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    # Image may lack curl; rely on port publish + client heartbeat
+
 volumes:
   offerpilot_pg:
   offerpilot_redis:
+  offerpilot_chroma:

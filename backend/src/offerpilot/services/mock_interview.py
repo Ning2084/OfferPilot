@@ -102,8 +102,45 @@ def build_question_plan(
     return plan[:4]
 
 
-def score_answer(answer: str, keywords: list[str] | None = None) -> dict[str, Any]:
+def score_answer(
+    answer: str,
+    keywords: list[str] | None = None,
+    *,
+    question: str | None = None,
+) -> dict[str, Any]:
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
     text = (answer or "").strip()
+    if llm_ready() and text:
+        data = safe_chat_json(
+            system=(
+                "你是面试官。按四维打分 1-5：accuracy/structure/depth/expression，并给一句中文 advice。"
+                "输出 JSON：{\"scores\":{\"accuracy\":n,\"structure\":n,\"depth\":n,\"expression\":n},\"advice\":str}"
+            ),
+            user=f"题目：{question or ''}\n关键词：{keywords or []}\n回答：{text[:3000]}",
+        )
+        if isinstance(data, dict) and isinstance(data.get("scores"), dict):
+            scores = data["scores"]
+            try:
+                out_scores = {
+                    "accuracy": int(scores.get("accuracy", 3)),
+                    "structure": int(scores.get("structure", 3)),
+                    "depth": int(scores.get("depth", 3)),
+                    "expression": int(scores.get("expression", 3)),
+                }
+                for k, v in list(out_scores.items()):
+                    out_scores[k] = max(1, min(5, v))
+                avg = sum(out_scores.values()) / 4
+                return {
+                    "scores": out_scores,
+                    "avg": round(avg, 2),
+                    "advice": str(data.get("advice") or "继续用 STAR 补充量化结果"),
+                    "degraded": False,
+                    "degraded_reason": None,
+                }
+            except (TypeError, ValueError):
+                pass
+
     length = len(text)
     kw = keywords or []
     hit = sum(1 for k in kw if k and k.lower() in text.lower())
@@ -169,7 +206,7 @@ def score_answer(answer: str, keywords: list[str] | None = None) -> dict[str, An
         "avg": round(avg, 2),
         "advice": "；".join(advice_parts),
         "degraded": True,
-        "degraded_reason": "规则评分（无 LLM）",
+        "degraded_reason": "规则评分（未配置 DeepSeek）",
     }
 
 
@@ -239,6 +276,7 @@ def apply_answer(
         scored = score_answer(
             (cur.get("a") or "") + "\n" + text,
             cur.get("keywords") or [],
+            question=cur.get("q"),
         )
         cur["scores"] = scored["scores"]
         cur["advice"] = scored["advice"]
@@ -246,6 +284,9 @@ def apply_answer(
         next_index = current_index + 1
         done_questions = next_index >= len(rounds)
         next_q = None if done_questions else rounds[next_index].get("q")
+        cur["degraded"] = bool(scored.get("degraded"))
+        if scored.get("degraded_reason"):
+            cur["degraded_reason"] = scored.get("degraded_reason")
         return {
             "rounds": rounds,
             "current_index": next_index if not done_questions else current_index,
@@ -255,13 +296,17 @@ def apply_answer(
             "followup": None,
             "last_scores": scored["scores"],
             "last_advice": scored["advice"],
-            "degraded": True,
+            "degraded": bool(scored.get("degraded")),
+            "degraded_reason": scored.get("degraded_reason"),
         }
 
     cur["a"] = text
     followup = cur.get("followup_prompt")
     # trigger followup when answer is thin
-    need_fu = bool(followup) and (len(text) < 80 or score_answer(text, cur.get("keywords")).get("avg", 0) < 3.2)
+    need_fu = bool(followup) and (
+        len(text) < 80
+        or score_answer(text, cur.get("keywords"), question=cur.get("q")).get("avg", 0) < 3.2
+    )
     if need_fu:
         cur["followup"] = followup
         rounds[current_index] = cur
@@ -274,12 +319,15 @@ def apply_answer(
             "followup": followup,
             "last_scores": None,
             "last_advice": "请再补充一层追问后再评分",
-            "degraded": True,
+            "degraded": False,
         }
 
-    scored = score_answer(text, cur.get("keywords") or [])
+    scored = score_answer(text, cur.get("keywords") or [], question=cur.get("q"))
     cur["scores"] = scored["scores"]
     cur["advice"] = scored["advice"]
+    cur["degraded"] = bool(scored.get("degraded"))
+    if scored.get("degraded_reason"):
+        cur["degraded_reason"] = scored.get("degraded_reason")
     rounds[current_index] = cur
     next_index = current_index + 1
     done_questions = next_index >= len(rounds)
@@ -293,5 +341,6 @@ def apply_answer(
         "followup": None,
         "last_scores": scored["scores"],
         "last_advice": scored["advice"],
-        "degraded": True,
+        "degraded": bool(scored.get("degraded")),
+        "degraded_reason": scored.get("degraded_reason"),
     }

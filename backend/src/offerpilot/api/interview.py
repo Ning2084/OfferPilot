@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from offerpilot.db import get_db
+from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.models import Interview, JobDescription, Resume, User
 from offerpilot.security import get_current_user
 from offerpilot.services.jd_analyze import analyze_jd
@@ -95,7 +96,11 @@ def _public(row: Interview) -> dict:
         "total_questions": len(rounds),
         "rounds": rounds,
         "summary": row.summary,
-        "degraded": True,
+        "degraded": bool(
+            (row.summary or {}).get("degraded")
+            or any(isinstance(r, dict) and r.get("degraded") for r in rounds)
+        ),
+        "degraded_reason": (row.summary or {}).get("degraded_reason"),
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -127,6 +132,28 @@ def list_interviews(
     ]
 
 
+@router.delete("")
+def clear_interviews(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    n = db.query(Interview).filter(Interview.user_id == user.id).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True, "deleted_count": n, "message": "已清空历史面试"}
+
+
+@router.delete("/{interview_id}")
+def delete_interview(
+    interview_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = _owned(db, user, interview_id)
+    db.delete(row)
+    db.commit()
+    return {"ok": True, "deleted_interview_id": str(interview_id)}
+
+
 @router.post("/start")
 def start_interview(
     body: StartRequest,
@@ -135,12 +162,36 @@ def start_interview(
 ):
     resume = _resume(db, user, body.resume_id)
     jd_parsed, jd_id, title = _jd(db, user, body.jd_id)
-    plan = build_question_plan(
-        resume.parsed or {},
-        jd_parsed,
-        difficulty=body.difficulty,
+    graph_out = invoke_task(
+        user_id=str(user.id),
+        skill_name="mock_interview",
+        user_input="开始模拟面试，按我的简历和目标岗位出题",
+        resume_parsed=resume.parsed or {},
+        resume_id=str(resume.id),
+        jd_parsed=jd_parsed,
         role_hint=title or "目标岗位",
+        difficulty=body.difficulty,
     )
+    payload_skill = skill_payload(graph_out)
+    qs = payload_skill.get("questions") or []
+    if qs:
+        plan = [
+            {
+                "index": q.get("index") or i,
+                "track": q.get("track") or "tech",
+                "q": q.get("q") or "",
+                "keywords": q.get("keywords") or [],
+            }
+            for i, q in enumerate(qs, 1)
+            if isinstance(q, dict) and q.get("q")
+        ]
+    else:
+        plan = build_question_plan(
+            resume.parsed or {},
+            jd_parsed,
+            difficulty=body.difficulty,
+            role_hint=title or "目标岗位",
+        )
     row = Interview(
         user_id=user.id,
         resume_id=resume.id,
@@ -155,7 +206,13 @@ def start_interview(
     db.add(row)
     db.commit()
     db.refresh(row)
-    return _public(row)
+    payload = _public(row)
+    payload["degraded"] = bool(
+        graph_out.get("degraded") or payload_skill.get("degraded", not graph_out.get("ok"))
+    )
+    payload["provider"] = payload_skill.get("provider") or "graph"
+    payload["via"] = graph_out.get("via")
+    return payload
 
 
 @router.get("/{interview_id}")
