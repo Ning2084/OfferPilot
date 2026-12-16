@@ -3,7 +3,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from offerpilot.api import application, auth, chat, eval as eval_api, gap, interview, jd, mcp, meta, profile, resume, salary
+from offerpilot.api import application, auth, chat, gap, interview, jd, mcp, meta, profile, resume, salary
+from offerpilot.api import eval as eval_api
 from offerpilot.config import get_settings
 from offerpilot.db import SessionLocal, init_db
 from offerpilot.services.skill_graph_seed import seed_skill_graph

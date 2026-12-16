@@ -1,6 +1,6 @@
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-import shutil
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session

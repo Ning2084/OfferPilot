@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from offerpilot.models import JobDescription, Resume
 
-
 MATCH_KEY = "_match"
 MATCHED_RESUME_KEY = "_matched_resume_id"
 

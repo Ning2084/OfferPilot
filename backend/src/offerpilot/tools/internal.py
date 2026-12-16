@@ -8,6 +8,7 @@ from pydantic import BaseModel, ValidationError
 
 from offerpilot.db import SessionLocal
 from offerpilot.memory.profile_store import reflect_write
+from offerpilot.models import Application
 from offerpilot.services.application_review import review_applications
 from offerpilot.services.diagnose import diagnose_resume
 from offerpilot.services.gap_graph import build_gap_graph
@@ -17,7 +18,6 @@ from offerpilot.services.mock_interview import build_question_plan, score_answer
 from offerpilot.services.parse_resume import parse_resume_file
 from offerpilot.services.resume_rewrite import rewrite_resume_bullets
 from offerpilot.services.salary_plan import estimate_salary
-from offerpilot.models import Application
 
 
 class ParseResumeArgs(BaseModel):
