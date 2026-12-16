@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from offerpilot.db import get_db
+from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.models import JobDescription, Resume, User
 from offerpilot.rag.store import resume_chunk_store
 from offerpilot.schemas import (
@@ -18,7 +19,6 @@ from offerpilot.schemas import (
     JdSuggestItem,
     JdSuggestResponse,
 )
-from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.security import get_current_user
 from offerpilot.services.jd_analyze import (
     extract_job_title,

@@ -1,12 +1,11 @@
 import os
 from typing import Any
 
+import redis
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-
-import redis
 
 from offerpilot.config import LLM_TOOL_USES, get_settings, update_llm_settings
 from offerpilot.db import get_db

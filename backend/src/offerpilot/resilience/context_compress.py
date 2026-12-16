@@ -185,7 +185,6 @@ def compress_payload(
         if not compressed_text:
             raise RuntimeError("empty_headroom_output")
         ratio = float(hr.get("ratio") or (1 - len(compressed_text) / max(raw_len, 1)))
-        savings = float(hr.get("savings_percent") or 0)
         provider = str(hr.get("provider") or "headroom")
         # no-op / truncate / missing transformers → structured path must still hit ≥40%
         if (

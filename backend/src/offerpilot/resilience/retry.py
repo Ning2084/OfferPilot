@@ -3,12 +3,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
-
-T = TypeVar("T")
 
 
-async def with_retry(
+async def with_retry[T](
     fn: Callable[[], Awaitable[T]],
     *,
     retries: int = 3,
@@ -28,7 +25,7 @@ async def with_retry(
     raise last
 
 
-def with_retry_sync(
+def with_retry_sync[T](
     fn: Callable[[], T],
     *,
     retries: int = 2,

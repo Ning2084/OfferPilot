@@ -15,7 +15,6 @@ from typing import Any
 
 from offerpilot.mcp_servers.host import call_tool, get_prompt, list_capabilities, read_resource
 
-
 SERVER_INFO = {"name": "offerpilot-mcp", "version": "0.1.0"}
 PROTOCOL_VERSION = "2024-11-05"
 

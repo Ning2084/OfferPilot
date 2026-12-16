@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-
 TRACKS = ("tech", "project", "behavior")
 
 STAR_HINTS = ("situation", "task", "action", "result", "背景", "任务", "行动", "结果", "因此", "导致")

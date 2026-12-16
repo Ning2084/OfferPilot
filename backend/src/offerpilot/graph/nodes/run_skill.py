@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-"""Deprecated compatibility shim.
-
-P1 routes to compiled skill_* subgraphs via register_skills.
-This node remains for smoke scripts that call run_skill_node directly.
-"""
-
 from offerpilot.graph.state import GraphState
 from offerpilot.skills.registry import get_skill
+
+# Deprecated compatibility shim.
+# P1 routes to compiled skill_* subgraphs via register_skills.
+# This node remains for smoke scripts that call run_skill_node directly.
 
 
 def run_skill_node(state: GraphState) -> dict:
