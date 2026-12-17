@@ -2,13 +2,14 @@ import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link, useNavigate } from 'react-router-dom'
-import { api, setToken } from '../api/client'
+import { api, GATEWAY_HINT, isBackendUnavailable, setToken, waitForBackend } from '../api/client'
 import { registerSchema, type RegisterValues } from '../lib/authSchema'
 import { useSessionStore } from '../store/sessionStore'
 
 export function RegisterPage() {
   const nav = useNavigate()
   const [error, setError] = useState('')
+  const [status, setStatus] = useState('')
   const resetStream = useSessionStore((s) => s.resetStream)
   const {
     register,
@@ -19,18 +20,43 @@ export function RegisterPage() {
     defaultValues: { username: '', email: '', password: '' },
   })
 
+  async function registerOnce(values: RegisterValues) {
+    const res = await api<{ access_token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+    setToken(res.access_token)
+    resetStream()
+    nav('/')
+  }
+
   async function onSubmit(values: RegisterValues) {
     setError('')
+    setStatus('')
     try {
-      const res = await api<{ access_token: string }>('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify(values),
-      })
-      setToken(res.access_token)
-      resetStream()
-      nav('/')
+      await registerOnce(values)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '注册失败')
+      if (!isBackendUnavailable(err)) {
+        setError(err instanceof Error ? err.message : '注册失败')
+        return
+      }
+      setStatus('后端正在启动，请稍候…')
+      const ok = await waitForBackend({
+        timeoutMs: 90_000,
+        onTick: (ms) => setStatus(`后端正在启动，请稍候…已等待 ${Math.max(1, Math.round(ms / 1000))}s`),
+      })
+      if (!ok) {
+        setStatus('')
+        setError(GATEWAY_HINT)
+        return
+      }
+      setStatus('后端已就绪，正在注册…')
+      try {
+        await registerOnce(values)
+      } catch (err2) {
+        setStatus('')
+        setError(err2 instanceof Error ? err2.message : '注册失败')
+      }
     }
   }
 
@@ -71,9 +97,10 @@ export function RegisterPage() {
             <input type="password" autoComplete="new-password" {...register('password')} />
             {errors.password ? <span className="error text-sm">{errors.password.message}</span> : null}
           </label>
+          {status ? <p className="muted">{status}</p> : null}
           {error ? <div className="error">{error}</div> : null}
           <button type="submit" disabled={isSubmitting} className="w-full">
-            {isSubmitting ? '提交中…' : '注册'}
+            {isSubmitting ? (status ? '等待后端…' : '提交中…') : '注册'}
           </button>
           <p className="muted">
             已有账号？<Link to="/login">登录</Link>

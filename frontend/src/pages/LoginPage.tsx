@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, setToken } from '../api/client'
+import { api, GATEWAY_HINT, isBackendUnavailable, setToken, waitForBackend } from '../api/client'
 import { loginSchema, type LoginValues } from '../lib/authSchema'
 import { useSessionStore } from '../store/sessionStore'
 
@@ -10,6 +10,7 @@ export function LoginPage() {
   const nav = useNavigate()
   const [params] = useSearchParams()
   const [error, setError] = useState('')
+  const [status, setStatus] = useState('')
   const resetStream = useSessionStore((s) => s.resetStream)
   const {
     register,
@@ -20,19 +21,45 @@ export function LoginPage() {
     defaultValues: { email: '', password: '' },
   })
 
+  async function loginOnce(values: LoginValues) {
+    const res = await api<{ access_token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    })
+    setToken(res.access_token)
+    resetStream()
+    const next = params.get('next')
+    nav(next && next.startsWith('/') ? next : '/')
+  }
+
   async function onSubmit(values: LoginValues) {
     setError('')
+    setStatus('')
     try {
-      const res = await api<{ access_token: string }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify(values),
-      })
-      setToken(res.access_token)
-      resetStream()
-      const next = params.get('next')
-      nav(next && next.startsWith('/') ? next : '/')
+      await loginOnce(values)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '登录失败')
+      if (!isBackendUnavailable(err)) {
+        setError(err instanceof Error ? err.message : '登录失败')
+        return
+      }
+      // Cold start: Vite 已开、uvicorn/Postgres 仍在起来 → 轮询健康检查后自动重试
+      setStatus('后端正在启动，请稍候…')
+      const ok = await waitForBackend({
+        timeoutMs: 90_000,
+        onTick: (ms) => setStatus(`后端正在启动，请稍候…已等待 ${Math.max(1, Math.round(ms / 1000))}s`),
+      })
+      if (!ok) {
+        setStatus('')
+        setError(GATEWAY_HINT)
+        return
+      }
+      setStatus('后端已就绪，正在登录…')
+      try {
+        await loginOnce(values)
+      } catch (err2) {
+        setStatus('')
+        setError(err2 instanceof Error ? err2.message : '登录失败')
+      }
     }
   }
 
@@ -68,9 +95,10 @@ export function LoginPage() {
             <input type="password" autoComplete="current-password" {...register('password')} />
             {errors.password ? <span className="error text-sm">{errors.password.message}</span> : null}
           </label>
+          {status ? <p className="muted">{status}</p> : null}
           {error ? <div className="error">{error}</div> : null}
           <button type="submit" disabled={isSubmitting} className="w-full">
-            {isSubmitting ? '登录中…' : '登录'}
+            {isSubmitting ? (status ? '等待后端…' : '登录中…') : '登录'}
           </button>
           <p className="muted">
             还没有账号？<Link to="/register">注册</Link>

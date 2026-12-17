@@ -36,24 +36,63 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-const GATEWAY_HINT =
+export const GATEWAY_HINT =
   '后端暂时不可用（8011）。请确认已启动：uv run uvicorn offerpilot.main:app --reload --reload-dir src --host 127.0.0.1 --port 8011'
 
-/** Retry transient proxy failures while uvicorn --reload is bouncing. */
-async function fetchWithRetry(path: string, init: RequestInit, attempts = 3): Promise<Response> {
+export function isBackendUnavailable(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  const m = err.message
+  return (
+    m.includes('8011') ||
+    m.includes('后端暂时不可用') ||
+    m.includes('后端未就绪') ||
+    m.includes('E_GATEWAY') ||
+    m.includes('Failed to fetch') ||
+    m.includes('NetworkError')
+  )
+}
+
+/** Poll /api/health until Postgres-ready backend answers (cold start / compose race). */
+export async function waitForBackend(opts?: {
+  timeoutMs?: number
+  intervalMs?: number
+  onTick?: (elapsedMs: number) => void
+}): Promise<boolean> {
+  const timeoutMs = opts?.timeoutMs ?? 90_000
+  const intervalMs = opts?.intervalMs ?? 1_500
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    opts?.onTick?.(Date.now() - start)
+    try {
+      const res = await fetch('/api/health', { method: 'GET', cache: 'no-store' })
+      if (res.ok) {
+        const body = (await res.json().catch(() => null)) as { status?: string; postgres?: boolean } | null
+        if (body?.status === 'ok' && body.postgres !== false) return true
+        if (body?.status === 'ok') return true
+      }
+    } catch {
+      /* still booting */
+    }
+    await sleep(intervalMs)
+  }
+  return false
+}
+
+/** Retry transient proxy failures while uvicorn --reload / docker is bouncing. */
+async function fetchWithRetry(path: string, init: RequestInit, attempts = 6): Promise<Response> {
   let lastErr: unknown
   for (let i = 0; i < attempts; i++) {
     try {
       const res = await fetch(path, init)
       if ((res.status === 502 || res.status === 503 || res.status === 504) && i < attempts - 1) {
-        await sleep(350 * (i + 1))
+        await sleep(Math.min(2000, 400 * (i + 1)))
         continue
       }
       return res
     } catch (err) {
       lastErr = err
       if (i < attempts - 1) {
-        await sleep(350 * (i + 1))
+        await sleep(Math.min(2000, 400 * (i + 1)))
         continue
       }
     }
