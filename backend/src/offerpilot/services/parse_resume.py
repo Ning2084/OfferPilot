@@ -1,40 +1,156 @@
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from offerpilot.config import get_settings
 from offerpilot.schemas import Education, Experience, ProjectItem, ResumeJSON
 
+logger = logging.getLogger(__name__)
+
+_OCR_WORKER = Path(__file__).resolve().parent / "ocr_worker_main.py"
+
+
+def _ocr_extra_installed() -> bool:
+    try:
+        import importlib.util
+
+        return (
+            importlib.util.find_spec("rapidocr_onnxruntime") is not None
+            or importlib.util.find_spec("winocr") is not None
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pdf_ocr_text(path: Path) -> tuple[str, list[str]]:
+    """Primary path: render PDF pages → RapidOCR in a subprocess (Windows-safe)."""
+    warnings: list[str] = []
+    settings = get_settings()
+    if not getattr(settings, "resume_ocr_enabled", True):
+        return "", ["OCR 已关闭（RESUME_OCR_ENABLED=0）"]
+    if not _ocr_extra_installed():
+        return "", ["OCR 引擎未安装，请执行：uv sync --extra ocr"]
+
+    scale = float(getattr(settings, "resume_ocr_dpi_scale", 2.0) or 2.0)
+    scale = max(1.0, min(scale, 3.5))
+    req = {"path": str(path.resolve()), "scale": scale}
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(_OCR_WORKER)],
+            input=json.dumps(req, ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            timeout=120.0,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "", ["OCR 超时（120s），已准备降级 PDF 文本层"]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("OCR subprocess failed to start: %s", exc)
+        return "", [f"OCR 子进程启动失败：{exc}"]
+
+    if proc.returncode != 0 and not (proc.stdout or b"").strip():
+        err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
+        return "", [f"OCR 子进程异常退出（code={proc.returncode}）{('：' + err) if err else ''}"]
+
+    try:
+        payload = json.loads((proc.stdout or b"{}").decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return "", ["OCR 子进程返回非 JSON，已准备降级"]
+
+    if not payload.get("ok"):
+        return "", [f"OCR 失败：{payload.get('error') or 'unknown'}"]
+
+    text = str(payload.get("text") or "").strip()
+    engine = str(payload.get("engine") or "ocr")
+    if text:
+        warnings.append(f"文本来源：OCR（{engine} 子进程，scale={scale:g}）")
+    else:
+        warnings.append("OCR 未识别到有效文字")
+    return text, warnings
+
+
+def _pdf_text_layer(path: Path) -> tuple[str, list[str]]:
+    """Fallback: PyMuPDF embedded text layer (non-OCR)."""
+    warnings: list[str] = []
+    import fitz
+
+    doc = fitz.open(path)
+    try:
+        parts = [page.get_text() for page in doc]
+    finally:
+        doc.close()
+    text = "\n".join(parts).strip()
+    if text:
+        warnings.append("文本来源：PDF 文本层")
+    if len(text) < 40:
+        warnings.append("PDF 文本层过少，可能为扫描件")
+    return text, warnings
+
+
+def _docx_text(path: Path) -> tuple[str, list[str]]:
+    from docx import Document
+
+    doc = Document(str(path))
+    text = "\n".join(p.text for p in doc.paragraphs).strip()
+    warnings = ["文本来源：DOCX 段落抽取"] if text else ["DOCX 无可读段落"]
+    return text, warnings
+
 
 def extract_text(path: Path) -> tuple[str, list[str]]:
+    """Extract plain text. PDF: 文本层优先，过薄再 OCR（扫描件）。DOCX: 段落抽取。"""
     warnings: list[str] = []
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         try:
-            import fitz
+            layer_text, layer_warn = _pdf_text_layer(path)
+            warnings.extend(layer_warn)
+            if len(layer_text.strip()) >= 40:
+                # 可编辑 PDF：跳过 OCR，结构化预览秒级返回
+                return layer_text, warnings
 
-            doc = fitz.open(path)
-            try:
-                parts = [page.get_text() for page in doc]
-            finally:
-                doc.close()
-            text = "\n".join(parts).strip()
+            ocr_text, ocr_warn = _pdf_ocr_text(path)
+            warnings.extend(ocr_warn)
+            if len(ocr_text.strip()) >= 40:
+                return ocr_text, warnings
+            if layer_text.strip() or ocr_text.strip():
+                # 两者都薄：取较长结果
+                if len(ocr_text.strip()) >= len(layer_text.strip()):
+                    return ocr_text, warnings
+                return layer_text, warnings
+            raise ValueError("PDF 无法抽取文本（文本层与 OCR 均失败）")
+        except ValueError:
+            raise
         except Exception as exc:  # noqa: BLE001
+            try:
+                layer_text, layer_warn = _pdf_text_layer(path)
+                warnings.append(f"抽取异常，已降级文本层：{exc}")
+                warnings.extend(layer_warn)
+                if layer_text.strip():
+                    return layer_text, warnings
+            except Exception as inner:  # noqa: BLE001
+                raise ValueError(f"PDF 解析失败：{exc}; 兜底亦失败：{inner}") from inner
             raise ValueError(f"PDF 解析失败：{exc}") from exc
-        if len(text) < 40:
-            warnings.append("文本过少，可能为扫描件（本切片未启用 OCR）")
-        return text, warnings
     if suffix in {".docx", ".doc"}:
         try:
-            from docx import Document
-
-            doc = Document(str(path))
-            text = "\n".join(p.text for p in doc.paragraphs).strip()
+            text, doc_warn = _docx_text(path)
+            warnings.extend(doc_warn)
+            if not text.strip():
+                raise ValueError("DOCX 无文本内容")
+            return text, warnings
+        except ValueError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"DOCX 解析失败：{exc}") from exc
-        return text, warnings
     raise ValueError(f"不支持的文件类型: {suffix}")
 
 
@@ -364,13 +480,18 @@ def _llm_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
 def parse_resume_file(
     path: Path, *, user_id: str, version: int
 ) -> ResumeJSON:
+    """Upload parse pipeline: OCR(text) → LLM structure → rule structure."""
     text, extract_warnings = extract_text(path)
     if not text.strip():
-        raise ValueError("无法抽取文本，请换可复制文本的 PDF/DOCX")
+        raise ValueError("无法抽取文本，请换可复制文本的 PDF/DOCX，或安装 OCR：uv sync --extra ocr")
     llm_parsed = _llm_parse(text, user_id=user_id, version=version, source_file=str(path))
     if llm_parsed:
         llm_parsed.parse_warnings = [*extract_warnings, *llm_parsed.parse_warnings]
         return llm_parsed
     parsed = rule_parse(text, user_id=user_id, version=version, source_file=str(path))
-    parsed.parse_warnings = [*extract_warnings, *parsed.parse_warnings]
+    parsed.parse_warnings = [
+        *extract_warnings,
+        "LLM 结构化未成功，已降级规则解析",
+        *parsed.parse_warnings,
+    ]
     return parsed

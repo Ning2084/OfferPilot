@@ -51,6 +51,13 @@ def on_startup() -> None:
     get_checkpointer()
     get_store()
     reset_graph()
+
+    from offerpilot.observability.langsmith_setup import configure_langsmith
+
+    ls = configure_langsmith()
+    if ls.get("enabled"):
+        log.info("LangSmith enabled project=%s", ls.get("project"))
+
     db = SessionLocal()
     try:
         seed_skill_graph(db)

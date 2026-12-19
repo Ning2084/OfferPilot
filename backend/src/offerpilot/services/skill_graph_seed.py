@@ -83,6 +83,21 @@ NODES: list[dict] = [
     {"id": "yolo", "name": "YOLO", "category": "CV", "aliases": ["yolov5", "yolov8", "yolov9"]},
     {"id": "coco", "name": "COCO", "category": "CV", "aliases": ["mscoco", "coco dataset"]},
     {"id": "visdrone", "name": "VisDrone", "category": "CV", "aliases": ["vis-drone", "drone detection"]},
+    # CV deploy / acceleration
+    {"id": "cuda", "name": "CUDA", "category": "CV", "aliases": ["gpu", "cudnn"]},
+    {"id": "tensorrt", "name": "TensorRT", "category": "CV", "aliases": ["trt"]},
+    {"id": "onnx", "name": "ONNX", "category": "CV", "aliases": ["onnxruntime", "ort"]},
+    {
+        "id": "model_deploy",
+        "name": "模型部署",
+        "category": "CV",
+        "aliases": ["部署", "推理服务", "model serving", "serving"],
+    },
+    # Backend engineering extras
+    {"id": "celery", "name": "Celery", "category": "工程", "aliases": ["异步任务", "task queue"]},
+    {"id": "nginx", "name": "Nginx", "category": "工程", "aliases": ["反向代理"]},
+    {"id": "pytest", "name": "Pytest", "category": "工程", "aliases": ["单元测试", "unit test"]},
+    {"id": "ci_cd", "name": "CI/CD", "category": "工程", "aliases": ["github actions", "gitlab ci", "流水线"]},
 ]
 
 # src is prerequisite of dst when rel=requires
@@ -132,6 +147,26 @@ EDGES: list[dict] = [
     {"src_id": "object_detection", "dst_id": "visdrone", "rel": "requires", "weight": 0.8},
     {"src_id": "coco", "dst_id": "visdrone", "rel": "co_occurs", "weight": 0.55},
     {"src_id": "yolo", "dst_id": "visdrone", "rel": "co_occurs", "weight": 0.5},
+    # CV deploy chain
+    {"src_id": "pytorch", "dst_id": "cuda", "rel": "co_occurs", "weight": 0.75},
+    {"src_id": "cuda", "dst_id": "tensorrt", "rel": "requires", "weight": 0.82},
+    {"src_id": "pytorch", "dst_id": "onnx", "rel": "requires", "weight": 0.78},
+    {"src_id": "onnx", "dst_id": "tensorrt", "rel": "co_occurs", "weight": 0.7},
+    {"src_id": "onnx", "dst_id": "model_deploy", "rel": "requires", "weight": 0.8},
+    {"src_id": "tensorrt", "dst_id": "model_deploy", "rel": "requires", "weight": 0.85},
+    {"src_id": "fastapi", "dst_id": "model_deploy", "rel": "co_occurs", "weight": 0.55},
+    {"src_id": "object_detection", "dst_id": "model_deploy", "rel": "co_occurs", "weight": 0.6},
+    {"src_id": "yolo", "dst_id": "model_deploy", "rel": "co_occurs", "weight": 0.55},
+    # Backend extras
+    {"src_id": "python", "dst_id": "celery", "rel": "requires", "weight": 0.8},
+    {"src_id": "redis", "dst_id": "celery", "rel": "requires", "weight": 0.75},
+    {"src_id": "fastapi", "dst_id": "celery", "rel": "co_occurs", "weight": 0.6},
+    {"src_id": "linux", "dst_id": "nginx", "rel": "requires", "weight": 0.7},
+    {"src_id": "http", "dst_id": "nginx", "rel": "requires", "weight": 0.65},
+    {"src_id": "python", "dst_id": "pytest", "rel": "requires", "weight": 0.7},
+    {"src_id": "git", "dst_id": "ci_cd", "rel": "requires", "weight": 0.75},
+    {"src_id": "docker", "dst_id": "ci_cd", "rel": "co_occurs", "weight": 0.65},
+    {"src_id": "pytest", "dst_id": "ci_cd", "rel": "co_occurs", "weight": 0.55},
 ]
 
 

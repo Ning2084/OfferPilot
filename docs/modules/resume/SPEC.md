@@ -61,7 +61,8 @@
 ### 2.3 明确不做
 
 - 爬取/存储他人简历；批量代投；简历造假编造
-- 扫描件 OCR（可 warnings 提示）；多租户计费
+- 多租户计费  
+- ~~扫描件 OCR~~：**已落地** — PDF 默认 OCR 优先（RapidOCR；Windows 上 onnx 不可用时用系统 Media.Ocr/`winocr`），PyMuPDF 文本层 / DOCX 段落为抽字兜底；结构化仍 LLM→规则
 
 ### 2.4 允许的降级
 

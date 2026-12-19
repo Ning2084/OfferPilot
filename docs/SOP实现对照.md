@@ -30,6 +30,8 @@
 | 11 | Agent 评测 | ✅ | 默认完整图；三档+增益；真实熔断；超时双报告 |
 | 12 | RAG 评测 | ✅ | 默认 ragas→LLM→deterministic_judge；四指标 gate；CI quality |
 
+> 可观测补充（2026-12-17）：LangSmith 已接线（`observability/langsmith_setup` + `@traceable(chat_completions)`）；无 Key 时关闭。本地 SSE/`node_trace` 仍双轨并存。
+
 ## 前端 SOP
 
 | 项 | 状态 |

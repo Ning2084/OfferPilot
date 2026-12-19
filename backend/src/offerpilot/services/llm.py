@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 import httpx
+from langsmith import traceable
 
 from offerpilot.config import get_settings
 
@@ -55,6 +56,47 @@ def _log_deepseek_sample(
         print(line, flush=True)
 
 
+def _attach_usage_to_run(usage: dict[str, Any] | None, model: str) -> None:
+    """Best-effort token metadata on current LangSmith run."""
+    if not usage:
+        return
+    try:
+        from langsmith.run_helpers import get_current_run_tree
+
+        rt = get_current_run_tree()
+        if rt is None:
+            return
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        total = usage.get("total_tokens")
+        meta = {
+            "ls_provider": "deepseek",
+            "ls_model_name": model,
+        }
+        if prompt is not None:
+            meta["prompt_tokens"] = prompt
+        if completion is not None:
+            meta["completion_tokens"] = completion
+        if total is not None:
+            meta["total_tokens"] = total
+        # usage_metadata is picked up by LangSmith LLM run UI when present
+        rt.extra = {**(getattr(rt, "extra", None) or {}), **meta}
+        if hasattr(rt, "set"):
+            try:
+                rt.set(
+                    usage_metadata={
+                        "input_tokens": prompt,
+                        "output_tokens": completion,
+                        "total_tokens": total,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@traceable(name="chat_completions", run_type="llm")
 def chat(
     *,
     system: str,
@@ -103,6 +145,7 @@ def chat(
 
     latency_ms = (time.perf_counter() - t0) * 1000
     usage = data.get("usage") if isinstance(data, dict) else None
+    usage_dict = usage if isinstance(usage, dict) else None
     try:
         msg = data["choices"][0]["message"]
         content = (msg.get("content") or "").strip()
@@ -116,17 +159,18 @@ def chat(
                 latency_ms=latency_ms,
                 user_preview=(user or "")[:80],
                 content_preview="",
-                usage=usage if isinstance(usage, dict) else None,
+                usage=usage_dict,
                 error="empty_content",
             )
             raise LLMError(f"Empty DeepSeek content: {data!r}")
+        _attach_usage_to_run(usage_dict, str(data.get("model") or model))
         _log_deepseek_sample(
             model=str(data.get("model") or model),
             ok=True,
             latency_ms=latency_ms,
             user_preview=(user or "")[:80],
             content_preview=content[:120],
-            usage=usage if isinstance(usage, dict) else None,
+            usage=usage_dict,
         )
         return content
     except (KeyError, IndexError, TypeError) as exc:
@@ -136,7 +180,7 @@ def chat(
             latency_ms=latency_ms,
             user_preview=(user or "")[:80],
             content_preview="",
-            usage=usage if isinstance(usage, dict) else None,
+            usage=usage_dict,
             error=f"bad_shape:{exc}",
         )
         raise LLMError(f"Unexpected DeepSeek response: {data!r}") from exc

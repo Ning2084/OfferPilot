@@ -89,7 +89,25 @@ API_PORT=8011
 | 前端代理 | `frontend/vite.config.ts` | `/api` → `http://127.0.0.1:8011`，不配 Key |
 | Checkpoint | 默认用 `POSTGRES_URI` 推导；可选 `CHECKPOINT_POSTGRES_URI` | 需 Docker Postgres 已启动 |
 | RAG | 默认 Chroma；Windows 推荐 `CHROMA_HTTP_URL` + compose `chroma` | 逃生：`OP_DISABLE_CHROMADB=1`（无 vector_json） |
-| SOP 尚未接线 | LangSmith / MCP / Headroom / 专用 Embedding | 深层能力未完成前无需填写 |
+| LangSmith | `LANGSMITH_TRACING` + `LANGSMITH_API_KEY` | 见下文 §3.1；无 Key 强制关追踪 |
+| 可选深化 | 专用 Embedding HTTP、自建 LANGSMITH_ENDPOINT | 见 `.env.example` |
+
+### 3.1 LangSmith（可观测）
+
+```env
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_xxxxxxxx
+LANGSMITH_PROJECT=offerpilot
+# LANGSMITH_ENDPOINT=   # 仅自建/代理时需要
+```
+
+| 行为 | 说明 |
+|------|------|
+| 有 Key + TRACING=true | 启动时开启；图 invoke/stream 带 tags/metadata；`chat_completions` 经 `@traceable` |
+| 无 Key | 即使 TRACING=true 也**强制关闭**，startup 打 warning |
+| 自检 | `GET /api/llm/status` → `langsmith.enabled` / `project` / `has_key` |
+
+会话工作台 Trace 轨与 `TraceEvent` 仍本地可用，与 LangSmith 双轨并存。
 
 ---
 

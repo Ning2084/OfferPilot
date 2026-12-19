@@ -8,6 +8,7 @@ import { EvalPage } from './pages/EvalPage'
 import { GapPage } from './pages/GapPage'
 import { InterviewPage } from './pages/InterviewPage'
 import { JdPage } from './pages/JdPage'
+import { JdQuestionsPage } from './pages/JdQuestionsPage'
 import { LoginPage } from './pages/LoginPage'
 import { ProfilePage } from './pages/ProfilePage'
 import { RegisterPage } from './pages/RegisterPage'
@@ -51,6 +52,14 @@ export default function App() {
         element={
           <RequireAuth>
             <JdPage />
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/jd/questions"
+        element={
+          <RequireAuth>
+            <JdQuestionsPage />
           </RequireAuth>
         }
       />

@@ -33,6 +33,16 @@ type GapItem = {
   prereq_chain: string[]
   fix_targets: string[]
   priority: number
+  priority_reason?: string
+}
+
+type LearningStep = {
+  step: number
+  skill_id: string
+  title: string
+  why?: string
+  project_hint?: string
+  depends_on?: string[]
 }
 
 type GapGraphResponse = {
@@ -41,9 +51,11 @@ type GapGraphResponse = {
   nodes: GapNode[]
   edges: GapEdge[]
   gaps: GapItem[]
+  learning_path?: LearningStep[]
   warnings: string[]
   degraded: boolean
   match_preview?: { score?: number }
+  provider?: string
 }
 
 type LayoutNode = GapNode & { x: number; y: number; label: string; w: number }
@@ -403,23 +415,57 @@ export function GapPage() {
           </section>
 
           <section className="panel">
-            <h2>补齐顺序（{graph.gaps.length}）</h2>
-            <ul className="issue-list">
-              {graph.gaps.map((g) => (
-                <li
-                  key={g.skill}
-                  className="issue-item"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setSelectedId(g.skill)}
-                >
-                  <div className="issue-meta">
-                    <span className="sev medium">#{g.priority}</span>
-                    <strong className="issue-type">{g.skill_name || g.skill}</strong>
-                  </div>
-                  <p className="issue-detail">{(g.prereq_chain || []).join(' → ') || '—'}</p>
-                </li>
-              ))}
-            </ul>
+            <h2>
+              技术路线
+              {(graph.learning_path?.length || graph.gaps.length)
+                ? `（${graph.learning_path?.length || graph.gaps.length}）`
+                : ''}
+            </h2>
+            {graph.learning_path && graph.learning_path.length > 0 ? (
+              <ol className="issue-list" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                {graph.learning_path.map((step) => (
+                  <li
+                    key={`${step.step}-${step.skill_id}`}
+                    className="issue-item"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setSelectedId(step.skill_id)}
+                  >
+                    <div className="issue-meta">
+                      <span className="sev medium">#{step.step}</span>
+                      <strong className="issue-type">{step.title}</strong>
+                    </div>
+                    {step.why ? <p className="issue-detail">{step.why}</p> : null}
+                    {step.project_hint ? (
+                      <p className="muted" style={{ marginTop: 4 }}>
+                        项目锚点：{step.project_hint}
+                      </p>
+                    ) : null}
+                    {(step.depends_on || []).length > 0 ? (
+                      <p className="muted" style={{ marginTop: 2 }}>
+                        依赖：{(step.depends_on || []).join(' → ')}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <ul className="issue-list">
+                {graph.gaps.map((g) => (
+                  <li
+                    key={g.skill}
+                    className="issue-item"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setSelectedId(g.skill)}
+                  >
+                    <div className="issue-meta">
+                      <span className="sev medium">#{g.priority}</span>
+                      <strong className="issue-type">{g.skill_name || g.skill}</strong>
+                    </div>
+                    <p className="issue-detail">{(g.prereq_chain || []).join(' → ') || '—'}</p>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </>
       )}

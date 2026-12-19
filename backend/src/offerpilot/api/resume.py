@@ -6,12 +6,12 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from offerpilot.config import get_settings
-from offerpilot.db import get_db
+from offerpilot.db import SessionLocal, get_db
 from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.models import Application, Interview, JobDescription, Profile, Resume, User
 from offerpilot.rag.store import resume_chunk_store
@@ -19,6 +19,36 @@ from offerpilot.schemas import Diagnosis, ResumeDetail, ResumeListItem, UploadRe
 from offerpilot.security import get_current_user
 from offerpilot.services.diagnose import diagnose_resume
 from offerpilot.services.parse_resume import parse_resume_file
+
+
+def _bg_full_diagnose(user_id: str, resume_id: str, parsed: dict) -> None:
+    """上传后异步跑完整诊断，不阻塞结构化预览返回。"""
+    log = logging.getLogger("offerpilot.resume")
+    db = SessionLocal()
+    try:
+        diagnosis_data = _diagnosis_via_graph(str(user_id), parsed, str(resume_id))
+        if not isinstance(diagnosis_data, dict) or not isinstance(diagnosis_data.get("issues"), list):
+            diagnosis_data = diagnose_resume(parsed).model_dump()
+            diagnosis_data["via"] = "service:diagnose_resume:bg"
+        stored = Diagnosis.model_validate(
+            {
+                "ok": diagnosis_data.get("ok", True),
+                "issues": diagnosis_data.get("issues") or [],
+                "coverage": diagnosis_data.get("coverage") or {},
+                "degraded": bool(diagnosis_data.get("degraded")),
+                "degraded_reason": diagnosis_data.get("degraded_reason"),
+            }
+        ).model_dump()
+        stored["via"] = diagnosis_data.get("via") or "graph:bg"
+        row = db.get(Resume, uuid.UUID(str(resume_id)))
+        if row and str(row.user_id) == str(user_id):
+            row.diagnosis = stored
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("background diagnose failed for %s: %s", resume_id, exc)
+        db.rollback()
+    finally:
+        db.close()
 
 
 def _diagnosis_via_graph(user_id: str, parsed: dict, resume_id: str | None = None) -> dict:
@@ -213,6 +243,7 @@ def _scrub_resume_profile(db: Session, user_id: uuid.UUID) -> None:
 
 @router.post("/upload", response_model=UploadResponse)
 async def upload_resume(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -259,52 +290,23 @@ async def upload_resume(
     # Keep human-facing source name; disk path stays on Resume.file_path
     parsed_data["source_file"] = original_filename
 
-    # 与「重新分析」同源：LangGraph → Skill → Tool → diagnose_resume
-    # （规则 → _collapse_issues 去冗余 → LLM 精炼 ≤8）。图失败则同算法 service 兜底。
-    def _service_full_diagnose(*, reason: str | None = None) -> dict:
-        data = diagnose_resume(parsed_data).model_dump()
-        data["via"] = "service:diagnose_resume:upload"
-        if reason:
-            data["degraded"] = True
-            data["degraded_reason"] = data.get("degraded_reason") or reason
-        return data
-
+    # 上传关键路径：规则快诊 → 立即返回结构化预览；完整图诊断后台补齐
     try:
-        diagnosis_data = _diagnosis_via_graph(str(user.id), parsed_data, str(resume_id))
-        graph_bad = (
-            not isinstance(diagnosis_data, dict)
-            or diagnosis_data.get("ok") is False
-            or str(diagnosis_data.get("via") or "").startswith("graph:failed")
-            or not isinstance(diagnosis_data.get("issues"), list)
-        )
-        if graph_bad:
-            log.warning(
-                "upload graph diagnose incomplete (%s); service full diagnose",
-                diagnosis_data.get("degraded_reason") or diagnosis_data.get("via"),
-            )
-            diagnosis_data = _service_full_diagnose(
-                reason=str(
-                    diagnosis_data.get("degraded_reason")
-                    or diagnosis_data.get("error")
-                    or "graph_diagnose_incomplete"
-                )
-            )
+        diagnosis_data = diagnose_resume(parsed_data, use_llm=False).model_dump()
+        diagnosis_data["via"] = "service:diagnose_resume:rules_fast"
+        diagnosis_data["pending_full"] = True
     except Exception as exc:  # noqa: BLE001
-        log.warning("full diagnose failed on upload, service fallback: %s", exc)
-        try:
-            diagnosis_data = _service_full_diagnose(reason=f"上传诊断降级：{exc}")
-        except Exception as exc2:  # noqa: BLE001
-            log.warning("diagnose service also failed on upload: %s", exc2)
-            diagnosis_data = {
-                "ok": True,
-                "issues": [],
-                "coverage": {},
-                "degraded": True,
-                "degraded_reason": f"诊断降级：{exc2}",
-                "via": "service:diagnose_resume",
-            }
+        log.warning("fast diagnose failed on upload: %s", exc)
+        diagnosis_data = {
+            "ok": True,
+            "issues": [],
+            "coverage": {},
+            "degraded": True,
+            "degraded_reason": f"快诊降级：{exc}",
+            "via": "service:diagnose_resume:empty",
+            "pending_full": True,
+        }
 
-    # 落库形态与 rediagnose 一致：Diagnosis 字段 + via
     stored_diagnosis = Diagnosis.model_validate(
         {
             "ok": diagnosis_data.get("ok", True),
@@ -315,6 +317,8 @@ async def upload_resume(
         }
     ).model_dump()
     stored_diagnosis["via"] = diagnosis_data.get("via")
+    if diagnosis_data.get("pending_full"):
+        stored_diagnosis["pending_full"] = True
 
     row = Resume(
         id=resume_id,
@@ -339,6 +343,13 @@ async def upload_resume(
         resume_chunk_store.upsert_resume_sections(str(user.id), version, parsed_data)
     except Exception as exc:  # noqa: BLE001
         log.warning("RAG upsert skipped after upload: %s", exc)
+
+    background_tasks.add_task(
+        _bg_full_diagnose,
+        str(user.id),
+        str(resume_id),
+        parsed_data,
+    )
 
     return UploadResponse(
         resume_id=resume_id,
@@ -587,18 +598,33 @@ def rewrite_confirm(
     if confirmed is False or body.get("cancel"):
         clear_pending(tid)
         try:
+            from offerpilot.observability.langsmith_setup import graph_run_config
+
             graph = get_graph()
-            snap = graph.get_state({"configurable": {"thread_id": tid}})
+            cfg = graph_run_config(
+                tid,
+                run_name="rewrite_cancel",
+                tags=["offerpilot", "resume", "rewrite"],
+                metadata={"user_id": str(user.id), "resume_id": str(resume_id)},
+            )
+            snap = graph.get_state(cfg)
             if getattr(snap, "interrupts", None):
-                graph.invoke(Command(resume={"confirmed": False, "cancelled": True}), {"configurable": {"thread_id": tid}})
+                graph.invoke(Command(resume={"confirmed": False, "cancelled": True}), cfg)
         except Exception:  # noqa: BLE001
             logging.getLogger("offerpilot.resume").warning("interrupt cancel failed", exc_info=True)
         return {"pending_rewrite": False, "cancelled": True}
 
     # Official: resume interrupted skill (applies inside graph)
     try:
+        from offerpilot.observability.langsmith_setup import graph_run_config
+
         graph = get_graph()
-        config = {"configurable": {"thread_id": tid}}
+        config = graph_run_config(
+            tid,
+            run_name="rewrite_confirm",
+            tags=["offerpilot", "resume", "rewrite"],
+            metadata={"user_id": str(user.id), "resume_id": str(resume_id)},
+        )
         snap = graph.get_state(config)
         if getattr(snap, "interrupts", None):
             final = graph.invoke(Command(resume={"confirmed": True}), config)

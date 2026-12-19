@@ -16,6 +16,7 @@ def invoke_task(
     resume_id: str | None = None,
     jd_text: str | None = None,
     jd_parsed: dict[str, Any] | None = None,
+    match: dict[str, Any] | None = None,
     role_hint: str | None = None,
     difficulty: str | None = None,
     thread_id: str | None = None,
@@ -50,6 +51,7 @@ def invoke_task(
         "resume_id": resume_id,
         "jd_text": jd_text,
         "jd_parsed": jd_parsed or {},
+        "match": match or {},
         "role_hint": role_hint,
         "difficulty": difficulty or "medium",
         "salary_role": salary_role,
@@ -69,7 +71,14 @@ def invoke_task(
         "tool_results": [],
         "docs": [],
     }
-    config = {"configurable": {"thread_id": tid}}
+    from offerpilot.observability.langsmith_setup import graph_run_config
+
+    config = graph_run_config(
+        tid,
+        run_name=f"task:{skill_name}",
+        tags=["offerpilot", "task", skill_name],
+        metadata={"user_id": str(user_id), "skill_name": skill_name},
+    )
     try:
         final = get_graph().invoke(state, config)
     except Exception as exc:  # noqa: BLE001

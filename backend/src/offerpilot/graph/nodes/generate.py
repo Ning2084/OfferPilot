@@ -224,15 +224,26 @@ def _generate_node_raw(state: GraphState) -> dict:
 
         nodes = gap.get("nodes") or []
         gaps = gap.get("gaps") or []
+        path = gap.get("learning_path") or []
         lines = [f"差距图谱：节点 {len(nodes)}，缺口 {len(gaps)}。"]
-        for g in gaps[:10]:
-            chain = " → ".join(g.get("prereq_chain") or [])
-            lines.append(
-                f"{g.get('priority')}. {g.get('skill_name') or g.get('skill')} "
-                f"（卡：{','.join(g.get('blocks_roles') or [])}）补齐链：{chain}"
-            )
-            for ft in (g.get("fix_targets") or [])[:1]:
-                lines.append(f"   · {ft}")
+        if path:
+            lines.append("技术路线：")
+            for step in path[:10]:
+                lines.append(
+                    f"{step.get('step')}. {step.get('title') or step.get('skill_id')}"
+                    + (f"：{step.get('why')}" if step.get("why") else "")
+                )
+                if step.get("project_hint"):
+                    lines.append(f"   · 项目锚点：{step.get('project_hint')}")
+        else:
+            for g in gaps[:10]:
+                chain = " → ".join(g.get("prereq_chain") or [])
+                lines.append(
+                    f"{g.get('priority')}. {g.get('skill_name') or g.get('skill')} "
+                    f"（卡：{','.join(g.get('blocks_roles') or [])}）补齐链：{chain}"
+                )
+                for ft in (g.get("fix_targets") or [])[:1]:
+                    lines.append(f"   · {ft}")
         if gap.get("warnings"):
             lines.append("说明：" + "；".join(gap.get("warnings") or []))
         if gap.get("degraded") or state.get("degraded"):

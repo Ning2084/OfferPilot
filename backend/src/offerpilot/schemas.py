@@ -180,6 +180,22 @@ class JdSuggestResponse(BaseModel):
     suggestions: list[JdSuggestItem]
 
 
+class JdGenQuestionsRequest(BaseModel):
+    jd_id: UUID
+    difficulty: str = Field(default="medium", pattern="^(easy|medium|hard)$")
+    n: int = Field(default=4, ge=1, le=8)
+
+
+class JdGenQuestionsResponse(BaseModel):
+    jd_id: UUID
+    role: str | None = None
+    questions: list[dict[str, Any]]
+    total: int = 0
+    degraded: bool = False
+    provider: str | None = None
+    evidence: list[str] = Field(default_factory=list)
+
+
 class ChatRequest(BaseModel):
     query: str
     thread_id: str | None = None

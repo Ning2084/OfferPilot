@@ -10,6 +10,7 @@ from offerpilot.db import get_db
 from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.models import JobDescription, Resume, User
 from offerpilot.security import get_current_user
+from offerpilot.services.workspace import extract_match_snapshot
 from offerpilot.tools.internal import run_tool
 
 router = APIRouter(prefix="/api/gap-graph", tags=["gap"])
@@ -79,6 +80,7 @@ def _build_via_graph(
     jd_text: str,
     role_hint: str | None,
 ) -> dict:
+    snap = extract_match_snapshot(jd_parsed) or {}
     result = invoke_task(
         user_id=str(user_id),
         skill_name="gap_graph",
@@ -86,6 +88,7 @@ def _build_via_graph(
         resume_parsed=resume,
         jd_parsed=jd_parsed or None,
         jd_text=jd_text or None,
+        match=snap or None,
         role_hint=role_hint or "目标岗位",
     )
     graph = skill_payload(result)

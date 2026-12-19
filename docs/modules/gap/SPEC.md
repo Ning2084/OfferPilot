@@ -138,10 +138,21 @@ skill_edge(src_id, dst_id, rel, weight, evidence, PK(src,dst,rel))
     "fix_targets": ["建议在项目经历中补充缓存/Redis 相关量化结果"],
     "priority": 1
   }],
+  "learning_path": [{
+    "step": 1,
+    "skill_id": "redis",
+    "title": "补齐 Redis 缓存与淘汰策略",
+    "why": "JD 必备；匹配缺口 missing_must",
+    "project_hint": "在现有 API 项目补缓存命中率与延迟对比",
+    "depends_on": []
+  }],
   "warnings": [],
-  "degraded": false
+  "degraded": false,
+  "provider": "rules|rules+rag|rules+llm|rules+rag+llm"
 }
 ```
+
+强化（2026-12-18）：消费 `match.gaps` 提升 must/stack 优先级；前置链仅 `requires`；禁止捏造高置信边；RAG 证据 + LLM 输出 `learning_path`。
 
 ### 5.3 API
 
@@ -155,7 +166,7 @@ skill_edge(src_id, dst_id, rel, weight, evidence, PK(src,dst,rel))
 
 ## 6. 前端
 
-- `/gap`：选择简历/JD → 展示图（或层级卡片）+ gaps 有序列表 + 对话  
+- `/gap`：选择简历/JD → 展示图（或层级卡片）+ **技术路线 `learning_path`**（无则回退 gaps）+ 对话  
 - 工作台卡片解禁  
 - 无简历/JD 空态引导  
 
@@ -168,6 +179,7 @@ skill_edge(src_id, dst_id, rel, weight, evidence, PK(src,dst,rel))
 - [x] 有/无边两种路径（正常链 / 降级）可演示  
 - [x] `/gap` 联调；工作台可进入（SVG 关系图）  
 - [x] 不写回伪造简历内容  
+- [x] 输出含 `learning_path`；边以种子 `requires` 为主；可消费 match.gaps + RAG  
 
 ---
 

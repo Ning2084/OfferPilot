@@ -54,11 +54,20 @@ class Settings(BaseSettings):
     rerank_base_url: str = ""
     rag_recall_k: int = 20
     rag_rrf_k: int = 60
+    # Resume text extract: OCR primary (RapidOCR); PyMuPDF/docx text is fallback
+    resume_ocr_enabled: bool = True
+    resume_ocr_dpi_scale: float = 2.0
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # When false (default): graph failure returns degraded/error, no silent service re-run.
     allow_service_fallback: bool = False
     # When true: startup/meta warn if no LLM key (rules-only is not SOP happy path).
     require_llm: bool = False
+
+    # LangSmith (SOP §11.6) — no key ⇒ tracing forced off at startup
+    langsmith_tracing: bool = False
+    langsmith_api_key: str = ""
+    langsmith_project: str = "offerpilot"
+    langsmith_endpoint: str = ""
 
     @model_validator(mode="after")
     def _normalize_llm(self) -> Settings:

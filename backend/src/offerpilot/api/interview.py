@@ -8,13 +8,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from offerpilot.db import get_db
-from offerpilot.graph.invoke_task import invoke_task, skill_payload
 from offerpilot.models import Interview, JobDescription, Resume, User
 from offerpilot.security import get_current_user
 from offerpilot.services.jd_analyze import analyze_jd
 from offerpilot.services.mock_interview import (
+    MAX_ROUNDS,
     apply_answer,
-    build_question_plan,
+    gen_opening_question,
     summarize_rounds,
 )
 
@@ -53,7 +53,9 @@ def _jd(db: Session, user: User, jd_id: uuid.UUID | None) -> tuple[dict, uuid.UU
         row = db.get(JobDescription, jd_id)
         if not row or row.user_id != user.id:
             raise HTTPException(404, detail={"code": "E_NOT_FOUND", "message": "JD 不存在"})
-        return row.parsed or analyze_jd(row.raw_text), row.id, row.title
+        parsed = row.parsed if isinstance(row.parsed, dict) else {}
+        clean = {k: v for k, v in parsed.items() if not str(k).startswith("_")}
+        return clean or analyze_jd(row.raw_text), row.id, row.title
     latest = (
         db.query(JobDescription)
         .filter(JobDescription.user_id == user.id)
@@ -62,7 +64,9 @@ def _jd(db: Session, user: User, jd_id: uuid.UUID | None) -> tuple[dict, uuid.UU
     )
     if not latest:
         raise HTTPException(400, detail={"code": "E_VALIDATION", "message": "请先在 JD 模块保存岗位"})
-    return latest.parsed or analyze_jd(latest.raw_text), latest.id, latest.title
+    parsed = latest.parsed if isinstance(latest.parsed, dict) else {}
+    clean = {k: v for k, v in parsed.items() if not str(k).startswith("_")}
+    return clean or analyze_jd(latest.raw_text), latest.id, latest.title
 
 
 def _owned(db: Session, user: User, interview_id: uuid.UUID) -> Interview:
@@ -72,17 +76,22 @@ def _owned(db: Session, user: User, interview_id: uuid.UUID) -> Interview:
     return row
 
 
+def _target_rounds(row: Interview) -> int:
+    meta = row.summary if isinstance(row.summary, dict) else {}
+    try:
+        n = int(meta.get("target_rounds") or MAX_ROUNDS)
+    except (TypeError, ValueError):
+        n = MAX_ROUNDS
+    return max(1, min(n, 8))
+
+
 def _public(row: Interview) -> dict:
     rounds = row.rounds or []
     idx = row.current_index or 0
-    awaiting = bool(row.awaiting_followup)
     current_q = None
-    followup = None
-    if row.status != "finished" and rounds:
-        if 0 <= idx < len(rounds):
-            current_q = rounds[idx].get("q")
-            if awaiting:
-                followup = rounds[idx].get("followup")
+    if row.status != "finished" and rounds and 0 <= idx < len(rounds):
+        current_q = rounds[idx].get("q")
+    target = _target_rounds(row)
     return {
         "interview_id": str(row.id),
         "resume_id": str(row.resume_id) if row.resume_id else None,
@@ -90,12 +99,13 @@ def _public(row: Interview) -> dict:
         "difficulty": row.difficulty,
         "status": row.status,
         "current_index": row.current_index,
-        "awaiting_followup": row.awaiting_followup,
+        "awaiting_followup": False,
         "question": current_q,
-        "followup": followup,
-        "total_questions": len(rounds),
+        "followup": None,
+        "total_questions": target,
         "rounds": rounds,
         "summary": row.summary,
+        "mode": "adaptive",
         "degraded": bool(
             (row.summary or {}).get("degraded")
             or any(isinstance(r, dict) and r.get("degraded") for r in rounds)
@@ -125,8 +135,8 @@ def list_interviews(
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "overall": (r.summary or {}).get("overall"),
             "answered": (r.summary or {}).get("answered")
-            or len([x for x in (r.rounds or []) if x.get("scores")]),
-            "total": len(r.rounds or []),
+            or len([x for x in (r.rounds or []) if x.get("a")]),
+            "total": int((r.summary or {}).get("target_rounds") or MAX_ROUNDS),
         }
         for r in rows
     ]
@@ -160,58 +170,52 @@ def start_interview(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """自适应开场：只精出第一题，后续题在作答后按上下文生成。"""
     resume = _resume(db, user, body.resume_id)
     jd_parsed, jd_id, title = _jd(db, user, body.jd_id)
-    graph_out = invoke_task(
-        user_id=str(user.id),
-        skill_name="mock_interview",
-        user_input="开始模拟面试，按我的简历和目标岗位出题",
-        resume_parsed=resume.parsed or {},
-        resume_id=str(resume.id),
-        jd_parsed=jd_parsed,
-        role_hint=title or "目标岗位",
+    role = title or "目标岗位"
+    opening = gen_opening_question(
+        resume.parsed or {},
+        jd_parsed,
+        role_hint=role,
         difficulty=body.difficulty,
     )
-    payload_skill = skill_payload(graph_out)
-    qs = payload_skill.get("questions") or []
-    if qs:
-        plan = [
-            {
-                "index": q.get("index") or i,
-                "track": q.get("track") or "tech",
-                "q": q.get("q") or "",
-                "keywords": q.get("keywords") or [],
-            }
-            for i, q in enumerate(qs, 1)
-            if isinstance(q, dict) and q.get("q")
-        ]
-    else:
-        plan = build_question_plan(
-            resume.parsed or {},
-            jd_parsed,
-            difficulty=body.difficulty,
-            role_hint=title or "目标岗位",
-        )
+    first = {
+        "index": 1,
+        "track": opening.get("track") or "project",
+        "q": opening.get("q") or "",
+        "keywords": opening.get("keywords") or [],
+        "rationale": opening.get("rationale") or "",
+        "degraded": bool(opening.get("degraded")),
+        "provider": opening.get("provider"),
+    }
+    if not first["q"]:
+        raise HTTPException(500, detail={"code": "E_GEN", "message": "开场题生成失败"})
+
     row = Interview(
         user_id=user.id,
         resume_id=resume.id,
         jd_id=jd_id,
         difficulty=body.difficulty,
         status="in_progress",
-        rounds=plan,
+        rounds=[first],
         current_index=0,
         awaiting_followup=False,
-        summary={},
+        summary={
+            "target_rounds": MAX_ROUNDS,
+            "mode": "adaptive",
+            "role": role,
+            "degraded": bool(opening.get("degraded")),
+            "provider": opening.get("provider"),
+        },
     )
     db.add(row)
     db.commit()
     db.refresh(row)
     payload = _public(row)
-    payload["degraded"] = bool(
-        graph_out.get("degraded") or payload_skill.get("degraded", not graph_out.get("ok"))
-    )
-    payload["provider"] = payload_skill.get("provider") or "graph"
-    payload["via"] = graph_out.get("via")
+    payload["degraded"] = bool(opening.get("degraded"))
+    payload["provider"] = opening.get("provider")
+    payload["via"] = "adaptive:opening"
     return payload
 
 
@@ -234,20 +238,42 @@ def answer_interview(
     row = _owned(db, user, interview_id)
     if row.status == "finished":
         raise HTTPException(400, detail={"code": "E_VALIDATION", "message": "面试已结束"})
+
+    resume = db.get(Resume, row.resume_id) if row.resume_id else None
+    jd_parsed, _, title = _jd(db, user, row.jd_id)
+    role = (row.summary or {}).get("role") if isinstance(row.summary, dict) else None
+    role = role or title or "目标岗位"
+
     result = apply_answer(
         list(row.rounds or []),
         body.answer,
-        awaiting_followup=bool(row.awaiting_followup),
         current_index=int(row.current_index or 0),
+        resume=(resume.parsed if resume else {}) or {},
+        jd=jd_parsed,
+        role_hint=str(role),
+        difficulty=row.difficulty or "medium",
+        max_rounds=_target_rounds(row),
     )
     if result.get("error"):
         raise HTTPException(400, detail={"code": "E_VALIDATION", "message": result["error"]})
+
     row.rounds = result["rounds"]
     row.current_index = result["current_index"]
-    row.awaiting_followup = result["awaiting_followup"]
+    row.awaiting_followup = False
     row.updated_at = datetime.now(timezone.utc)
+    meta = dict(row.summary or {}) if isinstance(row.summary, dict) else {}
+    if result.get("degraded"):
+        meta["degraded"] = True
+    row.summary = meta
+
     if result.get("phase") == "finished_questions":
-        row.summary = summarize_rounds(row.rounds)
+        summary = summarize_rounds(row.rounds)
+        summary["target_rounds"] = _target_rounds(row)
+        summary["mode"] = "adaptive"
+        summary["role"] = role
+        row.summary = summary
+        row.status = "finished"
+
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -255,6 +281,7 @@ def answer_interview(
     out["last_scores"] = result.get("last_scores")
     out["last_advice"] = result.get("last_advice")
     out["phase"] = result.get("phase")
+    out["next_provider"] = result.get("next_provider")
     return out
 
 
@@ -266,6 +293,10 @@ def finish_interview(
 ):
     row = _owned(db, user, interview_id)
     summary = summarize_rounds(list(row.rounds or []))
+    summary["target_rounds"] = _target_rounds(row)
+    summary["mode"] = "adaptive"
+    if isinstance(row.summary, dict) and row.summary.get("role"):
+        summary["role"] = row.summary.get("role")
     row.summary = summary
     row.status = "finished"
     row.updated_at = datetime.now(timezone.utc)
