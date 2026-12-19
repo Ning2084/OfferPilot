@@ -28,13 +28,21 @@ def _norm(s: str) -> str:
     return re.sub(r"[\s\-_/]+", "", s.lower())
 
 
+_ALIAS_CACHE: dict[str, str] | None = None
+_ALIAS_CACHE_N: int = -1
+
+
 def _alias_index(db: Session) -> dict[str, str]:
+    global _ALIAS_CACHE, _ALIAS_CACHE_N
+    n = db.query(SkillNode).count()
+    if _ALIAS_CACHE is not None and _ALIAS_CACHE_N == n:
+        return _ALIAS_CACHE
     idx: dict[str, str] = {}
-    for n in db.query(SkillNode).all():
-        idx[_norm(n.id)] = n.id
-        idx[_norm(n.name)] = n.id
-        for a in n.aliases or []:
-            idx[_norm(str(a))] = n.id
+    for node in db.query(SkillNode).all():
+        idx[_norm(node.id)] = node.id
+        idx[_norm(node.name)] = node.id
+        for a in node.aliases or []:
+            idx[_norm(str(a))] = node.id
     for t in TECH_PATTERNS:
         key = _norm(t)
         if key in {"postgres", "postgresql"}:
@@ -47,8 +55,8 @@ def _alias_index(db: Session) -> dict[str, str]:
             idx["objectdetection"] = "object_detection"
         elif key in {"computervision", "computer vision"}:
             idx["computervision"] = "computer_vision"
-        elif key not in idx and key in { _norm(x) for x in idx }:
-            pass
+    _ALIAS_CACHE = idx
+    _ALIAS_CACHE_N = n
     return idx
 
 
@@ -83,6 +91,11 @@ _CN_ALIASES: dict[str, str] = {
     "视觉": "computer_vision",
     "后端": "fastapi",
     "微服务": "kubernetes",
+    "模型部署": "model_deploy",
+    "推理加速": "tensorrt",
+    "异步任务": "celery",
+    "单元测试": "pytest",
+    "持续集成": "ci_cd",
 }
 
 
@@ -199,12 +212,13 @@ def _prereq_expand(
         if d <= 0 or sid in visited:
             return
         visited.add(sid)
+        # 仅 requires 作为前置依赖；co_occurs 不进入学习前置链
         rows = (
             db.query(SkillEdge)
-            .filter(SkillEdge.dst_id == sid, SkillEdge.rel.in_(["requires", "co_occurs"]))
+            .filter(SkillEdge.dst_id == sid, SkillEdge.rel == "requires")
             .all()
         )
-        rows = sorted(rows, key=lambda e: (0 if e.rel == "requires" else 1, -float(e.weight or 0)))
+        rows = sorted(rows, key=lambda e: -float(e.weight or 0))
         for e in rows[:4]:
             key = (e.src_id, e.dst_id, e.rel)
             if key not in edge_seen:
@@ -240,10 +254,9 @@ def _link_to_have(
     target: str,
     db: Session,
 ) -> None:
-    """If target has no inbound from graph yet, link from a related have or weak python hub."""
+    """仅连接种子图中真实存在的边，禁止捏造高置信 supports。"""
     if any(e["dst"] == target for e in edges):
         return
-    # prefer requires edge from existing have
     for hid in have_ids:
         row = (
             db.query(SkillEdge)
@@ -260,18 +273,188 @@ def _link_to_have(
                 }
             )
             return
-    # fallback: connect from first have if any, else skip (node still shown)
-    if have_ids:
-        # choose have with same category if possible
-        tgt = db.get(SkillNode, target)
-        best = None
-        for hid in have_ids:
-            h = db.get(SkillNode, hid)
-            if h and tgt and h.category and h.category == tgt.category:
-                best = hid
-                break
-        src = best or next(iter(have_ids))
-        edges.append({"src": src, "dst": target, "rel": "supports", "weight": 0.35})
+
+
+def _match_gap_boost(match_gaps: list[dict[str, Any]] | None) -> dict[str, float]:
+    """从匹配 gaps 给技能 token 加分，强化 must/stack 优先级。"""
+    boost: dict[str, float] = {}
+    for g in match_gaps or []:
+        if not isinstance(g, dict):
+            continue
+        item = str(g.get("item") or "")
+        typ = str(g.get("type") or "")
+        weight = 12.0 if typ == "missing_must" else 8.0 if typ == "missing_stack" else 3.0
+        key = _norm(item)
+        if key:
+            boost[key] = max(boost.get(key, 0.0), weight)
+        for tok in re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,24}|[\u4e00-\u9fff]{2,12}", item):
+            k = _norm(tok)
+            if len(k) >= 2:
+                boost[k] = max(boost.get(k, 0.0), weight * 0.6)
+    return boost
+
+
+def _rag_path_hints(
+    *,
+    user_id: str | None,
+    role: str,
+    missing_names: list[str],
+    jd: dict[str, Any],
+) -> list[str]:
+    if not user_id or not missing_names:
+        return []
+    try:
+        from offerpilot.rag.store import resume_chunk_store
+
+        q = " ".join([role] + missing_names[:6] + [str(x) for x in (jd.get("stack") or [])[:4]])
+        hits = resume_chunk_store.retrieve(
+            user_id,
+            q[:200],
+            top_k=4,
+            include_jd=True,
+            include_knowledge=True,
+            doc_types=["knowledge", "jd", "resume"],
+        )
+        out: list[str] = []
+        for h in hits or []:
+            t = (h.get("text") or h.get("document") or "").strip()
+            if t:
+                out.append(t[:320])
+        return out[:4]
+    except Exception:
+        return []
+
+
+def _rule_learning_path(
+    gaps: list[dict[str, Any]],
+    *,
+    role: str,
+) -> list[dict[str, Any]]:
+    path: list[dict[str, Any]] = []
+    step = 1
+    seen: set[str] = set()
+    for g in gaps:
+        chain = [c for c in (g.get("prereq_chain") or []) if c]
+        # 先前置后目标
+        ordered = [c for c in chain if c != g.get("skill")] + ([g.get("skill")] if g.get("skill") else [])
+        for sid in ordered:
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            name = g.get("skill_name") if sid == g.get("skill") else sid
+            path.append(
+                {
+                    "step": step,
+                    "skill_id": sid,
+                    "title": f"掌握 {name}",
+                    "why": f"服务「{role}」缺口优先级 #{g.get('priority')}",
+                    "project_hint": (g.get("fix_targets") or ["补充可验证项目证据"])[0],
+                    "depends_on": [c for c in ordered[: ordered.index(sid)] if c in seen][-2:],
+                }
+            )
+            step += 1
+            if step > 10:
+                return path
+    return path
+
+
+def _enhance_with_llm(
+    out: dict[str, Any],
+    *,
+    resume: dict[str, Any],
+    jd: dict[str, Any],
+    role: str,
+    rag_hints: list[str],
+) -> dict[str, Any]:
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+    from offerpilot.services.plain_text import to_chat_plain
+
+    gaps = out.get("gaps") or []
+    if not llm_ready() or not gaps:
+        out["learning_path"] = _rule_learning_path(gaps, role=role)
+        return out
+
+    allowed = {str(n.get("id")) for n in (out.get("nodes") or [])}
+    data = safe_chat_json(
+        system=(
+            "你是资深技术导师。基于差距图谱候选，输出可执行技术路线。"
+            "要求：1) learning_path 只使用给定 skill_id 白名单；"
+            "2) 顺序体现依赖（先基础后专项），服务目标岗位而非空泛建议；"
+            "3) why/project_hint 要具体，可引用检索证据，禁止编造简历没有的经历；"
+            "4) 同步润色各缺口 fix_targets。"
+            "输出 JSON："
+            '{"learning_path":[{"step":1,"skill_id":str,"title":str,"why":str,'
+            '"project_hint":str,"depends_on":[str]}],'
+            '"gaps":[{"skill":str,"fix_targets":[str]}]}'
+        ),
+        user=str(
+            {
+                "role": role,
+                "allowed_skill_ids": sorted(allowed),
+                "gaps": [
+                    {
+                        "skill": g.get("skill"),
+                        "skill_name": g.get("skill_name"),
+                        "prereq_chain": g.get("prereq_chain"),
+                        "priority": g.get("priority"),
+                        "fix_targets": g.get("fix_targets"),
+                    }
+                    for g in gaps[:10]
+                ],
+                "jd": {
+                    "must": (jd.get("must") or [])[:10],
+                    "stack": (jd.get("stack") or [])[:10],
+                },
+                "resume_skills": (resume.get("skills") or [])[:16],
+                "rag_hints": rag_hints,
+            }
+        )[:10000],
+    )
+    if not isinstance(data, dict):
+        out["learning_path"] = _rule_learning_path(gaps, role=role)
+        return out
+
+    path_in = data.get("learning_path")
+    path: list[dict[str, Any]] = []
+    if isinstance(path_in, list):
+        step = 1
+        seen: set[str] = set()
+        for item in path_in[:10]:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("skill_id") or "")
+            if sid not in allowed or sid in seen:
+                continue
+            seen.add(sid)
+            deps = [d for d in (item.get("depends_on") or []) if str(d) in allowed]
+            path.append(
+                {
+                    "step": step,
+                    "skill_id": sid,
+                    "title": to_chat_plain(str(item.get("title") or sid))[:80],
+                    "why": to_chat_plain(str(item.get("why") or ""))[:160],
+                    "project_hint": to_chat_plain(str(item.get("project_hint") or ""))[:160],
+                    "depends_on": [str(d) for d in deps][:4],
+                }
+            )
+            step += 1
+    out["learning_path"] = path or _rule_learning_path(gaps, role=role)
+
+    polished = data.get("gaps")
+    if isinstance(polished, list):
+        by_skill = {
+            str(g.get("skill")): g.get("fix_targets")
+            for g in polished
+            if isinstance(g, dict) and g.get("skill")
+        }
+        for g in out["gaps"]:
+            ft = by_skill.get(str(g.get("skill")))
+            if isinstance(ft, list) and ft:
+                g["fix_targets"] = [to_chat_plain(str(x)) for x in ft[:4] if x]
+        out["provider"] = "rules+rag+llm" if rag_hints else "rules+llm"
+    elif rag_hints:
+        out["provider"] = "rules+rag"
+    return out
 
 
 def build_gap_graph(
@@ -280,6 +463,9 @@ def build_gap_graph(
     jd: dict[str, Any],
     *,
     role_hint: str | None = None,
+    user_id: str | None = None,
+    match_gaps: list[dict[str, Any]] | None = None,
+    match_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     alias_idx = _alias_index(db)
     known_ids = set(alias_idx.values())
@@ -347,14 +533,29 @@ def build_gap_graph(
 
     role = role_hint or "目标岗位"
 
+    # 优先复用岗位匹配快照，避免再跑 match（RAG+LLM）
+    preview = match_preview if isinstance(match_preview, dict) and match_preview else None
+    effective_gaps = match_gaps
+    if effective_gaps is None and preview:
+        raw_gaps = preview.get("gaps")
+        effective_gaps = raw_gaps if isinstance(raw_gaps, list) else []
+    if preview is None and effective_gaps is None:
+        # 无快照才补算：规则分即可，跳过 polish/retrieve
+        preview = match_resume_jd(resume, jd, polish=False, retrieve=False)
+        effective_gaps = preview.get("gaps") if isinstance(preview, dict) else []
+    elif preview is None:
+        preview = {"score": None, "gaps": effective_gaps or [], "breakdown": {}}
+    gap_boost = _match_gap_boost(effective_gaps)
+
     if not missing and not unmapped:
         return {
             "nodes": list(nodes_map.values())[:_MAX_NODES],
             "edges": [],
             "gaps": [],
+            "learning_path": [],
             "warnings": warnings or ["未发现明显技能缺口，或 JD 未抽取到可比对技能"],
             "degraded": False,
-            "match_preview": match_resume_jd(resume, jd),
+            "match_preview": preview,
             "provider": "rules",
         }
 
@@ -362,16 +563,24 @@ def build_gap_graph(
     if missing:
         scored: list[tuple[float, str]] = []
         for mid in missing:
+            node = db.get(SkillNode, mid)
             req_n = (
                 db.query(SkillEdge)
                 .filter(SkillEdge.dst_id == mid, SkillEdge.rel == "requires")
                 .count()
             )
-            scored.append((float(req_n), mid))
+            name_keys = [_norm(mid)]
+            if node:
+                name_keys.append(_norm(node.name or ""))
+                for a in node.aliases or []:
+                    name_keys.append(_norm(str(a)))
+            boost = max((gap_boost.get(k, 0.0) for k in name_keys if k), default=0.0)
+            # must/stack 命中优先，其次依赖深度
+            scored.append((boost + float(req_n) * 0.5, mid))
         scored.sort(key=lambda x: (-x[0], x[1]))
 
         priority = 1
-        for _, mid in scored[:_MAX_GAPS]:
+        for score, mid in scored[:_MAX_GAPS]:
             chain, chain_edges = _prereq_expand(db, mid, have_ids)
             if len(chain) > 6:
                 chain = chain[-6:]
@@ -392,16 +601,19 @@ def build_gap_graph(
                         )
             _link_to_have(edges, have_ids, mid, db)
             node = db.get(SkillNode, mid)
+            skill_label = node.name if node else mid
+            why_src = "匹配缺口优先" if score >= 6 else "岗位技能差集"
             gaps.append(
                 {
                     "skill": mid,
-                    "skill_name": node.name if node else mid,
+                    "skill_name": skill_label,
                     "blocks_roles": [role],
                     "prereq_chain": chain,
                     "fix_targets": [
-                        f"建议在项目/工作经历中补充与 {node.name if node else mid} 相关的可量化结果（勿编造）"
+                        f"对照「{role}」补齐 {skill_label} 的可验证项目证据（指标/链路/职责，勿编造）"
                     ],
                     "priority": priority,
+                    "priority_reason": why_src,
                 }
             )
             priority += 1
@@ -494,42 +706,28 @@ def build_gap_graph(
         "nodes": nodes,
         "edges": uniq_edges,
         "gaps": gaps,
+        "learning_path": [],
         "warnings": warnings,
         "degraded": degraded,
-        "match_preview": match_resume_jd(resume, jd),
+        "match_preview": preview,
         "provider": "rules",
     }
 
-    from offerpilot.services.llm import llm_ready, safe_chat_json
+    missing_names = [str(g.get("skill_name") or g.get("skill") or "") for g in gaps]
+    rag_hints = _rag_path_hints(
+        user_id=user_id,
+        role=role,
+        missing_names=missing_names,
+        jd=jd,
+    )
+    if rag_hints:
+        out["rag_hint_count"] = len(rag_hints)
+        out["provider"] = "rules+rag"
 
-    if llm_ready() and gaps:
-        polished = safe_chat_json(
-            system=(
-                "为技能缺口润色 fix_targets（可执行、不编造经历）。"
-                '输出 JSON：{"gaps":[{"skill":str,"fix_targets":[str]}]}。'
-            ),
-            user=str(
-                [
-                    {
-                        "skill": g.get("skill"),
-                        "skill_name": g.get("skill_name"),
-                        "fix_targets": g.get("fix_targets"),
-                    }
-                    for g in gaps[:10]
-                ]
-            )[:5000],
-        )
-        if isinstance(polished, dict) and isinstance(polished.get("gaps"), list):
-            by_skill = {
-                str(g.get("skill")): g.get("fix_targets")
-                for g in polished["gaps"]
-                if isinstance(g, dict) and g.get("skill")
-            }
-            from offerpilot.services.plain_text import to_chat_plain
-
-            for g in out["gaps"]:
-                ft = by_skill.get(str(g.get("skill")))
-                if isinstance(ft, list) and ft:
-                    g["fix_targets"] = [to_chat_plain(str(x)) for x in ft[:4] if x]
-            out["provider"] = "deepseek"
-    return out
+    return _enhance_with_llm(
+        out,
+        resume=resume,
+        jd=jd,
+        role=role,
+        rag_hints=rag_hints,
+    )

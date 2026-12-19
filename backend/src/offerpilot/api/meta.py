@@ -71,6 +71,8 @@ def _llm_status_payload() -> dict[str, Any]:
         os.getenv("OP_REQUIRE_LLM", "").strip().lower() in {"1", "true", "yes"}
     )
     degraded = (not settings.llm_enabled) and require
+    from offerpilot.observability.langsmith_setup import langsmith_status
+
     return {
         "enabled": settings.llm_enabled,
         "provider": "deepseek",
@@ -91,6 +93,7 @@ def _llm_status_payload() -> dict[str, Any]:
         "allow_service_fallback": settings.service_fallback_allowed,
         "embedding_mode": settings.embedding_mode,
         "rerank_mode": settings.rerank_mode,
+        "langsmith": langsmith_status(),
     }
 
 

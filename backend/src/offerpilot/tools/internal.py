@@ -38,12 +38,17 @@ class AnalyzeJdArgs(BaseModel):
 class MatchResumeJdArgs(BaseModel):
     parsed_resume: dict[str, Any]
     parsed_jd: dict[str, Any]
+    polish: bool = True
+    retrieve: bool = True
 
 
 class BuildGapGraphArgs(BaseModel):
     parsed_resume: dict[str, Any]
     parsed_jd: dict[str, Any]
     role_hint: str | None = None
+    user_id: str | None = None
+    match_gaps: list[dict[str, Any]] | None = None
+    match_preview: dict[str, Any] | None = None
 
 
 class PlanMockInterviewArgs(BaseModel):
@@ -289,7 +294,12 @@ def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "match_resume_jd":
         return {
             "ok": True,
-            "result": match_resume_jd(validated.parsed_resume, validated.parsed_jd),
+            "result": match_resume_jd(
+                validated.parsed_resume,
+                validated.parsed_jd,
+                polish=validated.polish,
+                retrieve=validated.retrieve,
+            ),
             "llm": llm_ready(),
         }
     if name == "build_gap_graph":
@@ -300,6 +310,9 @@ def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 validated.parsed_resume,
                 validated.parsed_jd,
                 role_hint=validated.role_hint,
+                user_id=validated.user_id,
+                match_gaps=validated.match_gaps,
+                match_preview=validated.match_preview,
             )
         finally:
             db.close()
@@ -331,7 +344,7 @@ def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "result": _gen_questions(
                 validated.parsed_resume,
                 validated.parsed_jd,
-                4 if validated.difficulty != "hard" else 5,
+                5,
                 validated.difficulty,
             ),
             "llm": llm_ready(),

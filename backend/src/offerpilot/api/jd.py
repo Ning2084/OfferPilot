@@ -13,6 +13,8 @@ from offerpilot.rag.store import resume_chunk_store
 from offerpilot.schemas import (
     JdCreateRequest,
     JdDetail,
+    JdGenQuestionsRequest,
+    JdGenQuestionsResponse,
     JdListItem,
     JdMatchRequest,
     JdMatchResponse,
@@ -21,9 +23,12 @@ from offerpilot.schemas import (
 )
 from offerpilot.security import get_current_user
 from offerpilot.services.jd_analyze import (
+    analyze_jd,
     extract_job_title,
+    match_resume_jd,
     suggest_roles_for_resume,
 )
+from offerpilot.services.job_questions import gen_job_questions
 from offerpilot.services.workspace import attach_match_snapshot, extract_match_snapshot, matched_resume_id
 from offerpilot.tools.internal import run_tool
 
@@ -248,6 +253,41 @@ def list_jds(user: User = Depends(get_current_user), db: Session = Depends(get_d
     return items
 
 
+@router.post("/gen-questions", response_model=JdGenQuestionsResponse)
+def gen_questions_for_job(
+    body: JdGenQuestionsRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> JdGenQuestionsResponse:
+    """岗位出题：仅依据 JD 生成题目（LLM / 检索增强 / 规则），不使用简历。"""
+    row = db.get(JobDescription, body.jd_id)
+    if not row or row.user_id != user.id:
+        raise HTTPException(404, detail={"code": "E_NOT_FOUND", "message": "岗位不存在"})
+    parsed = row.parsed if isinstance(row.parsed, dict) and row.parsed else analyze_jd(row.raw_text or "")
+    # 去掉匹配快照等非 JD 字段，避免泄露简历侧信息进 prompt
+    clean = {
+        k: v
+        for k, v in (parsed or {}).items()
+        if not str(k).startswith("_") and k not in ("match",)
+    }
+    out = gen_job_questions(
+        clean,
+        role_hint=row.title or extract_job_title(row.raw_text or "") or "目标岗位",
+        difficulty=body.difficulty,
+        n=body.n,
+        user_id=str(user.id),
+    )
+    return JdGenQuestionsResponse(
+        jd_id=row.id,
+        role=out.get("role"),
+        questions=list(out.get("questions") or []),
+        total=int(out.get("total") or 0),
+        degraded=bool(out.get("degraded")),
+        provider=out.get("provider"),
+        evidence=list(out.get("evidence") or []),
+    )
+
+
 @router.post("/suggest-match", response_model=JdSuggestResponse)
 def suggest_match(
     body: JdMatchRequest,
@@ -258,6 +298,7 @@ def suggest_match(
     resume = _resolve_resume(db, user, body.resume_id)
     roles = suggest_roles_for_resume(resume.parsed or {})
     suggestions: list[JdSuggestItem] = []
+    # 推荐路径：直接 analyze+match，避免每个岗位各跑一遍完整 LangGraph
     for role in roles:
         title = _display_title(str(role.get("title") or "推荐岗位"))
         raw_text = str(role.get("requirements") or "").strip()
@@ -265,11 +306,9 @@ def suggest_match(
             continue
         if not raw_text.startswith("岗位"):
             raw_text = f"岗位：{title}\n{raw_text}"
-        parsed, match, via = _graph_analyze_and_match(
-            user_id=str(user.id),
-            resume_parsed=resume.parsed or {},
-            jd_text=raw_text,
-        )
+        parsed = analyze_jd(raw_text)
+        match = match_resume_jd(resume.parsed or {}, parsed)
+        via = "direct:analyze+match"
         match["resume_id"] = str(resume.id)
         match["via"] = via
         parsed_with_match = attach_match_snapshot(parsed, match, resume.id)
@@ -310,31 +349,47 @@ def match_jd(
     jd_id: uuid.UUID | None = None
     parsed: dict
     title: str | None = None
+    match: dict
+    via: str
+
     if body.jd_id:
         row = db.get(JobDescription, body.jd_id)
         if not row or row.user_id != user.id:
             raise HTTPException(status_code=404, detail={"code": "E_NOT_FOUND", "message": "岗位不存在"})
         jd_id = row.id
         title = _display_title(row.title, row.raw_text)
-        raw_for_graph = row.raw_text or ""
-        if row.parsed and (row.parsed.get("stack") or row.parsed.get("must")):
-            # Re-run skill with raw text so analyze+match both go through graph
-            raw_for_graph = row.raw_text or str(row.parsed)
+        existing = row.parsed if isinstance(row.parsed, dict) else {}
+        has_body = bool(existing.get("stack") or existing.get("must"))
+        if has_body:
+            # 已解析岗位：只重算匹配，跳过 analyze_jd + 完整 LangGraph
+            clean = {
+                k: v
+                for k, v in existing.items()
+                if not str(k).startswith("_") and k not in ("match",)
+            }
+            parsed = clean
+            match = match_resume_jd(resume.parsed or {}, dict(clean))
+            via = "direct:rematch"
+        else:
+            parsed, match, via = _graph_analyze_and_match(
+                user_id=str(user.id),
+                resume_parsed=resume.parsed or {},
+                jd_text=row.raw_text or "",
+            )
     elif body.raw_text:
         title = _resolve_title(body.title, body.raw_text)
-        raw_for_graph = body.raw_text
         jd_id = None
+        parsed, match, via = _graph_analyze_and_match(
+            user_id=str(user.id),
+            resume_parsed=resume.parsed or {},
+            jd_text=body.raw_text,
+        )
     else:
         raise HTTPException(
             status_code=400,
             detail={"code": "E_VALIDATION", "message": "请提供岗位 id 或岗位要求文本"},
         )
 
-    parsed, match, via = _graph_analyze_and_match(
-        user_id=str(user.id),
-        resume_parsed=resume.parsed or {},
-        jd_text=raw_for_graph,
-    )
     match["resume_id"] = str(resume.id)
     match["via"] = via
     parsed_with_match = attach_match_snapshot(parsed, match, resume.id)

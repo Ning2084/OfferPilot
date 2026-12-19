@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { displayJobTitle } from '../lib/jobTitle'
@@ -115,7 +115,13 @@ function TagBlock({ title, items }: { title: string; items?: string[] | null }) 
   )
 }
 
-function MatchResultPanel({ result }: { result: MatchPayload }) {
+function MatchResultPanel({
+  result,
+  onJobQuestions,
+}: {
+  result: MatchPayload
+  onJobQuestions: () => void
+}) {
   const gaps = result.match?.gaps || []
   const parsed = result.parsed
   const warns = visibleWarnings(parsed?.warnings)
@@ -126,10 +132,15 @@ function MatchResultPanel({ result }: { result: MatchPayload }) {
   return (
     <>
       <section className="panel">
-        <h2>
-          {jobTitle(result)} · 匹配分 {result.match.score}{' '}
-          <span className="pill">{scoreLabel}</span>
-        </h2>
+        <div className="row-between">
+          <h2>
+            {jobTitle(result)} · 匹配分 {result.match.score}{' '}
+            <span className="pill">{scoreLabel}</span>
+          </h2>
+          <button type="button" className="resume-nav-btn solid" onClick={onJobQuestions}>
+            岗位出题
+          </button>
+        </div>
         <div className="salary-band" style={{ marginTop: 12 }}>
           <div className="salary-cell">
             <span className="muted">技能覆盖</span>
@@ -187,6 +198,7 @@ function MatchResultPanel({ result }: { result: MatchPayload }) {
 }
 
 export function JdPage() {
+  const navigate = useNavigate()
   const qc = useQueryClient()
   const workspace = useWorkspace()
   const [mode, setMode] = useState<Mode>('resume')
@@ -316,6 +328,17 @@ export function JdPage() {
 
   const pending = suggestMut.isPending || matchMut.isPending || openJobMut.isPending
   const gateOk = hasResume && !!activeResumeId
+
+  function goJobQuestions(match?: MatchPayload | null) {
+    const src = match || displayResult
+    const q = new URLSearchParams()
+    const rid = String(src?.resume_id || activeResumeId || '')
+    const jid = String(src?.jd_id || '')
+    if (rid) q.set('resume_id', rid)
+    if (jid) q.set('jd_id', jid)
+    if (jid) setSelectedJdId(jid)
+    navigate(`/jd/questions?${q.toString()}`)
+  }
 
   return (
     <div className="page module-page">
@@ -493,14 +516,23 @@ export function JdPage() {
               <section className="panel">
                 <div className="row-between">
                   <h2>匹配结果</h2>
-                  <button
-                    type="button"
-                    className="resume-nav-btn solid"
-                    disabled={pending || !gateOk}
-                    onClick={onRematch}
-                  >
-                    {pending ? '匹配中…' : '重新匹配'}
-                  </button>
+                  <div className="match-result-actions">
+                    <button
+                      type="button"
+                      className="resume-nav-btn solid"
+                      onClick={() => goJobQuestions(displayResult)}
+                    >
+                      岗位出题
+                    </button>
+                    <button
+                      type="button"
+                      className="resume-nav-btn solid"
+                      disabled={pending || !gateOk}
+                      onClick={onRematch}
+                    >
+                      {pending ? '匹配中…' : '重新匹配'}
+                    </button>
+                  </div>
                 </div>
                 {suggestions.length > 1 && (
                   <div className="version-row" style={{ marginTop: 10 }}>
@@ -521,7 +553,10 @@ export function JdPage() {
                   </div>
                 )}
               </section>
-              <MatchResultPanel result={displayResult} />
+              <MatchResultPanel
+                result={displayResult}
+                onJobQuestions={() => goJobQuestions(displayResult)}
+              />
             </>
           )}
         </>

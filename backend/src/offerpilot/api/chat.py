@@ -20,8 +20,24 @@ from offerpilot.security import get_current_user
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 
-def _config(thread_id: str) -> dict:
-    return {"configurable": {"thread_id": thread_id}}
+def _config(
+    thread_id: str,
+    *,
+    user_id: str | None = None,
+    run_name: str = "chat",
+    tags: list[str] | None = None,
+) -> dict:
+    from offerpilot.observability.langsmith_setup import graph_run_config
+
+    meta: dict = {}
+    if user_id:
+        meta["user_id"] = str(user_id)
+    return graph_run_config(
+        thread_id,
+        run_name=run_name,
+        tags=tags or ["offerpilot", "chat"],
+        metadata=meta or None,
+    )
 
 
 def _interrupt_payload(raw: object) -> dict | None:
@@ -43,7 +59,8 @@ def _interrupt_payload(raw: object) -> dict | None:
 def _iter_graph_updates(state: dict | Command | None, thread_id: str) -> Iterator[dict]:
     """Use sync stream — PostgresSaver is sync and does not implement aget_tuple."""
     graph = get_graph()
-    config = _config(thread_id)
+    user_id = state.get("user_id") if isinstance(state, dict) else None
+    config = _config(thread_id, user_id=str(user_id) if user_id else None)
     yield {
         "event": "node_start",
         "data": json.dumps(
@@ -375,7 +392,7 @@ async def chat_resume(
         raise HTTPException(status_code=404, detail={"code": "E_NOT_FOUND", "message": "会话不存在"})
 
     graph = get_graph()
-    config = _config(body.thread_id)
+    config = _config(body.thread_id, user_id=str(user.id), run_name="chat_resume")
     snap = graph.get_state(config)
     has_interrupt = bool(getattr(snap, "interrupts", None) or ())
     next_nodes = tuple(getattr(snap, "next", None) or ())

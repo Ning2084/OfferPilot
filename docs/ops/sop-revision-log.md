@@ -17,6 +17,7 @@
 | 2026-12-16 | Phase 5：D2 Demo 剧本；D3–D5 对照收口；对照表全 ✅ | 默认=验收 | `demo-mainline.md` 等 |
 | 2026-12-16 | Phase 5：D2 Demo 剧本；D3–D5 对照收口；对照表全 ✅ | 默认=验收 | `demo-mainline.md` 等 |
 | — | C−A 最小增益 | 0.05（A≥0.99 时强制） | `OP_EVAL_MIN_GAIN_C_A` |
+| 2026-12-17 | LangSmith 接线：启动配置 + 图 metadata + `@traceable(chat_completions)` | SOP §11.6 可观测 | `observability/langsmith_setup.py`；无 Key 强制关 |
 
 ## 当前门槛（初值，待 Phase 2–3 收紧后更新）
 

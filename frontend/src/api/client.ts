@@ -78,20 +78,29 @@ export async function waitForBackend(opts?: {
   return false
 }
 
-/** Retry transient proxy failures while uvicorn --reload / docker is bouncing. */
+/** Retry transient proxy failures while uvicorn --reload / docker is bouncing.
+ *  Never retry mutating POSTs (e.g. /api/eval/run) — a 504 retry would start another full eval.
+ */
 async function fetchWithRetry(path: string, init: RequestInit, attempts = 6): Promise<Response> {
+  const method = (init.method || 'GET').toUpperCase()
+  const retryable = method === 'GET' || method === 'HEAD'
+  const maxAttempts = retryable ? attempts : 1
   let lastErr: unknown
-  for (let i = 0; i < attempts; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
     try {
       const res = await fetch(path, init)
-      if ((res.status === 502 || res.status === 503 || res.status === 504) && i < attempts - 1) {
+      if (
+        retryable &&
+        (res.status === 502 || res.status === 503 || res.status === 504) &&
+        i < maxAttempts - 1
+      ) {
         await sleep(Math.min(2000, 400 * (i + 1)))
         continue
       }
       return res
     } catch (err) {
       lastErr = err
-      if (i < attempts - 1) {
+      if (retryable && i < maxAttempts - 1) {
         await sleep(Math.min(2000, 400 * (i + 1)))
         continue
       }
@@ -110,7 +119,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   let res: Response
   try {
     res = await fetchWithRetry(path, { ...options, headers })
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err
+    if (err instanceof Error && err.name === 'AbortError') throw err
     throw new Error(GATEWAY_HINT)
   }
   if (!res.ok) {

@@ -13,9 +13,11 @@ cd d:\Appinstall\task\offer_line
 docker compose up -d
 
 cd d:\Appinstall\task\offer_line\backend
-uv sync
+uv sync --extra ocr
 uv run uvicorn offerpilot.main:app --reload --reload-dir src --host 127.0.0.1 --port 8011
 ```
+
+简历 PDF 默认 **OCR 优先**（子进程：RapidOCR；Windows 可用系统 `winocr`）；失败再兜底 PDF 文本层 / DOCX。不装 OCR 时仍可用文本层解析。
 
 **等到终端出现** `Application startup complete.` **再打开页面或点登录/注册。**
 

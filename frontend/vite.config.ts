@@ -10,9 +10,9 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8011',
         changeOrigin: true,
-        // Auth/upload may hit brief reload windows; keep long timeouts
-        timeout: 180_000,
-        proxyTimeout: 180_000,
+        // Eval /run can exceed 3min (full graph × cases); keep long timeouts
+        timeout: 900_000,
+        proxyTimeout: 900_000,
         configure: (proxy) => {
           proxy.on('error', (err, _req, res) => {
             // Surface ECONNREFUSED as JSON instead of opaque HTML Bad Gateway

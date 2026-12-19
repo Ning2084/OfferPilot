@@ -86,6 +86,8 @@ def plan_node(state: GraphState) -> dict:
                         "args": {
                             "parsed_resume": state.get("resume_parsed"),
                             "parsed_jd": jd_parsed,
+                            "user_id": str(state.get("user_id") or "") or None,
+                            "role_hint": state.get("role_hint") or "目标岗位",
                         },
                     }
                 )
@@ -156,6 +158,8 @@ def plan_node(state: GraphState) -> dict:
                         "args": {
                             "parsed_resume": state.get("resume_parsed"),
                             "parsed_jd": jd_for_gap,
+                            "user_id": str(state.get("user_id") or "") or None,
+                            "role_hint": state.get("role_hint") or "目标岗位",
                         },
                     }
                 )
@@ -188,6 +192,8 @@ def plan_node(state: GraphState) -> dict:
                         "args": {
                             "parsed_resume": state.get("resume_parsed"),
                             "parsed_jd": jd_parsed,
+                            "user_id": str(state.get("user_id") or "") or None,
+                            "role_hint": state.get("role_hint") or "目标岗位",
                         },
                     }
                 )

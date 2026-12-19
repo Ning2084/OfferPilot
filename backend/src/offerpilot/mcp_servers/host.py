@@ -205,6 +205,7 @@ def read_resource(uri: str) -> dict[str, Any]:
                 resume.parsed or {},
                 jd.parsed or {},
                 role_hint=jd.title or "目标岗位",
+                user_id=str(user_id),
             )
             return {
                 "ok": True,
@@ -216,6 +217,7 @@ def read_resource(uri: str) -> dict[str, Any]:
                     "nodes": graph.get("nodes"),
                     "edges": graph.get("edges"),
                     "gaps": graph.get("gaps"),
+                    "learning_path": graph.get("learning_path"),
                     "degraded": graph.get("degraded"),
                     "warnings": graph.get("warnings"),
                 },

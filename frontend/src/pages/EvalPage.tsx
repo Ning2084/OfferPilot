@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { api } from '../api/client'
+import { api, isBackendUnavailable } from '../api/client'
 
 type Suite = 'all' | 'agent' | 'rag'
 
@@ -166,8 +166,8 @@ function MetricBar({
 function ArmBars({ a, b, c }: { a?: number; b?: number; c?: number }) {
   const rows = [
     { key: 'A', label: 'A 纯 LLM', value: a },
-    { key: 'B', label: 'B 单 RAG', value: b },
-    { key: 'C', label: 'C 全工具', value: c },
+    { key: 'B', label: 'B 仅检索', value: b },
+    { key: 'C', label: 'C 完整图', value: c },
   ]
   return (
     <div className="eval-arm-list">
@@ -240,6 +240,8 @@ function Sparkline({
 export function EvalPage() {
   const [suite, setSuite] = useState<Suite>('all')
   const [showRaw, setShowRaw] = useState(false)
+  const runStartedAtRef = useRef<string | null>(null)
+  const runAbortRef = useRef<AbortController | null>(null)
 
   const latest = useQuery({
     queryKey: ['eval-report', suite],
@@ -258,12 +260,19 @@ export function EvalPage() {
   })
 
   const run = useMutation({
-    mutationFn: () =>
-      api<EvalReport>('/api/eval/run', {
+    mutationFn: async () => {
+      runAbortRef.current?.abort()
+      const ac = new AbortController()
+      runAbortRef.current = ac
+      runStartedAtRef.current = new Date().toISOString()
+      return api<EvalReport>('/api/eval/run', {
         method: 'POST',
         body: JSON.stringify({ suite, save: true }),
-      }),
-    onSuccess: () => {
+        signal: ac.signal,
+      })
+    },
+    onSettled: () => {
+      runAbortRef.current = null
       latest.refetch()
       history.refetch()
       resilience.refetch()
@@ -279,8 +288,45 @@ export function EvalPage() {
     onSuccess: () => resilience.refetch(),
   })
 
+  // While POST /run is in flight, poll saved report — server may finish before the HTTP response
+  // returns (long graph eval). Newer generated_at → treat as done and release the button.
+  useEffect(() => {
+    if (!run.isPending) return
+    const tick = window.setInterval(() => {
+      latest.refetch()
+    }, 4000)
+    return () => window.clearInterval(tick)
+  }, [run.isPending, latest])
+
+  useEffect(() => {
+    if (!run.isPending) return
+    const started = runStartedAtRef.current
+    const generated = latest.data?.generated_at
+    if (!started || !generated) return
+    if (generated >= started && (latest.data?.agent || latest.data?.rag)) {
+      runAbortRef.current?.abort()
+      runAbortRef.current = null
+      run.reset()
+      void history.refetch()
+      void resilience.refetch()
+    }
+    // Intentionally depend on report timestamp fields, not the whole mutation object.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run.isPending, latest.data?.generated_at, latest.data?.agent, latest.data?.rag])
+
   const report = run.data || latest.data
   const hasReport = Boolean(report && report.error !== 'no_reports' && (report.agent || report.rag))
+  const runBusy = run.isPending
+  const runErrorMessage =
+    run.isError && run.error instanceof Error
+      ? run.error.name === 'AbortError'
+        ? null
+        : isBackendUnavailable(run.error)
+          ? run.error.message
+          : run.error.message
+      : run.isError
+        ? '评测请求失败'
+        : null
 
   const agent = report?.agent
   const rag = report?.rag
@@ -305,63 +351,75 @@ export function EvalPage() {
         : null
 
   return (
-    <div className="page module-page eval-page module-console flex flex-col gap-4">
-      <div className="page-head">
-        <div>
-          <h1 className="tracking-tight">评测面板</h1>
-          <p className="text-[var(--ink-soft)]">
-            SOP 演示：Agent 五指标 · 三档对照 · RAG 四指标 · 压缩缓存 · 历史曲线 · CI 卡口
-          </p>
+    <div className="page module-page eval-page module-console flex flex-col gap-5">
+      <header className="eval-hero">
+        <div className="eval-hero-text">
+          <h1>评测面板</h1>
+          <p>选择套件运行评测，查看 Agent / RAG 指标与压缩缓存。</p>
         </div>
         {overallPass != null ? (
           <span className={`eval-pass-badge ${overallPass ? 'ok' : 'bad'}`}>
             {overallPass ? '门槛通过' : '门槛未过'}
           </span>
         ) : null}
-      </div>
+      </header>
 
-      <div className="step-rail" aria-label="评测步骤">
+      <div className="eval-step-rail" aria-label="评测步骤">
         <span className={suite ? 'on' : ''}>选套件</span>
-        <span className={run.isPending || report ? 'on' : ''}>跑评测</span>
-        <span className={report ? 'now' : ''}>看指标</span>
+        <span className={runBusy || report ? 'on' : ''}>跑评测</span>
+        <span className={hasReport ? 'now' : ''}>看指标</span>
       </div>
 
-      <section className="panel">
+      <section className="panel eval-run-panel">
         <h2>运行评测</h2>
-        <div className="gap-controls" style={{ alignItems: 'end' }}>
-          <label>
-            套件
-            <select value={suite} onChange={(e) => setSuite(e.target.value as Suite)}>
+        <div className="eval-toolbar">
+          <label className="eval-field">
+            <span>套件</span>
+            <select
+              value={suite}
+              onChange={(e) => setSuite(e.target.value as Suite)}
+              disabled={runBusy}
+            >
               <option value="all">全部</option>
               <option value="agent">Agent</option>
               <option value="rag">RAG</option>
             </select>
           </label>
-          <button type="button" onClick={() => run.mutate()} disabled={run.isPending}>
-            {run.isPending ? '运行中…' : '开始评测'}
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() => compressDemo.mutate()}
-            disabled={compressDemo.isPending}
-          >
-            {compressDemo.isPending ? '压缩中…' : '跑压缩 Demo'}
-          </button>
+          <div className="eval-actions">
+            <button
+              type="button"
+              className="eval-btn eval-btn-primary"
+              onClick={() => run.mutate()}
+              disabled={runBusy}
+            >
+              {runBusy ? '运行中…' : '开始评测'}
+            </button>
+            <button
+              type="button"
+              className="eval-btn eval-btn-secondary"
+              onClick={() => compressDemo.mutate()}
+              disabled={compressDemo.isPending || runBusy}
+            >
+              {compressDemo.isPending ? '压缩中…' : '压缩 Demo'}
+            </button>
+          </div>
         </div>
-        {run.isError ? <p className="error">{(run.error as Error).message}</p> : null}
+        {runBusy ? (
+          <p className="eval-run-meta">
+            评测进行中（全量可能需数分钟）。报告落盘后会自动刷新，无需重复点击。
+          </p>
+        ) : null}
+        {runErrorMessage ? <p className="error">{runErrorMessage}</p> : null}
         {compressDemo.isError ? <p className="error">{(compressDemo.error as Error).message}</p> : null}
         {hasReport ? (
-          <p className="muted" style={{ marginTop: 10 }}>
+          <p className="eval-run-meta">
             最近报告 · {report?.suite || suite}
             {report?.generated_at ? ` · ${shortTime(report.generated_at)}` : ''}
             {history.data?.count != null ? ` · 历史 ${history.data.count} 份` : ''}
           </p>
-        ) : (
-          <p className="muted" style={{ marginTop: 10 }}>
-            暂无报告。点击「开始评测」生成；多跑几次可形成历史曲线。
-          </p>
-        )}
+        ) : !runBusy ? (
+          <p className="eval-run-meta">暂无报告。点击「开始评测」生成；多跑几次可形成历史曲线。</p>
+        ) : null}
       </section>
 
       {hasReport ? (
@@ -409,12 +467,21 @@ export function EvalPage() {
           <div className="eval-split">
             <section className="panel">
               <h2>三档对照</h2>
-              <p className="muted">{agent?.comparison?.note || 'A 纯 LLM · B 单 RAG · C 全工具'}</p>
+              <p className="muted">
+                {agent?.comparison?.note ||
+                  '三档：A 纯LLM无工具 < B 仅检索 < C 完整图/工具；故障走真实熔断'}
+              </p>
               <ArmBars
                 a={agent?.comparison?.A ?? (metrics.task_success_rate_A as number)}
                 b={agent?.comparison?.B ?? (metrics.task_success_rate_B as number)}
                 c={agent?.comparison?.C ?? (metrics.task_success_rate_C as number)}
               />
+              {(agent?.comparison?.A === 0 || metrics.task_success_rate_A === 0) && (
+                <p className="muted" style={{ marginTop: 10, fontSize: 12 }}>
+                  A=0% 属预期：纯 LLM 几乎无简历上下文，故意难出有效 issues；B/C 更高才说明 Agent
+                  有增益。
+                </p>
+              )}
               <div className="eval-gate-row">
                 {agent?.gates ? (
                   <>
@@ -424,6 +491,11 @@ export function EvalPage() {
                     <span className={`eval-chip ${agent.gates.tool_accuracy_ok ? 'ok' : 'bad'}`}>
                       工具准确率 {agent.gates.tool_accuracy_ok ? '过' : '未过'}
                     </span>
+                    {agent.gates.gain_ok != null ? (
+                      <span className={`eval-chip ${agent.gates.gain_ok ? 'ok' : 'bad'}`}>
+                        C−A 增益 {agent.gates.gain_ok ? '过' : '未过'}
+                      </span>
+                    ) : null}
                   </>
                 ) : (
                   <span className="muted">本报告无 Agent 段</span>
@@ -551,7 +623,11 @@ export function EvalPage() {
           <section className="panel">
             <div className="eval-raw-head">
               <h2>报告明细</h2>
-              <button type="button" className="ghost-btn" onClick={() => setShowRaw((v) => !v)}>
+              <button
+                type="button"
+                className="eval-btn eval-btn-quiet"
+                onClick={() => setShowRaw((v) => !v)}
+              >
                 {showRaw ? '收起 JSON' : '展开 JSON'}
               </button>
             </div>

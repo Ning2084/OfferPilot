@@ -292,7 +292,7 @@ export function ResumePage() {
 
   const issues = detail.data?.diagnosis?.issues || []
   const warnings = ((detail.data?.parsed?.parse_warnings as string[] | undefined) || []).filter(
-    (w) => !/DeepSeek|结构化解析/.test(w),
+    (w) => !/DeepSeek|结构化解析|文本来源：OCR|winocr|scale=/i.test(w),
   )
   const parsedPreview = useMemo((): ParsedPreview | null => {
     if (!detail.data?.parsed) return null

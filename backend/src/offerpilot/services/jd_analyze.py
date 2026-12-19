@@ -414,17 +414,83 @@ def _resume_skill_set(resume: dict[str, Any]) -> set[str]:
 
 
 def _tech_covered(canon: str, skill_set: set[str], blob: str) -> bool:
-    if any(canon in s or s in canon for s in skill_set):
+    """更严：优先技能集合精确/互含；blob 命中要求整词边界，避免短串误伤。"""
+    c = (canon or "").strip().lower()
+    if not c:
+        return False
+    if any(c == s or (len(c) >= 3 and (c in s or s in c)) for s in skill_set):
         return True
-    # alias text forms
-    aliases = [canon]
-    if canon == "postgresql":
-        aliases += ["postgres", "postgresql", "pg"]
-    return any(a in blob for a in aliases)
+    aliases = [c]
+    if c == "postgresql":
+        aliases += ["postgres", "postgresql"]
+    elif c == "javascript":
+        aliases += ["javascript", "js"]
+    elif c == "typescript":
+        aliases += ["typescript", "ts"]
+    elif c == "kubernetes":
+        aliases += ["kubernetes", "k8s"]
+    for a in aliases:
+        if len(a) <= 2:
+            # 短词必须出现在技能集合，禁止靠长文本偶然包含
+            continue
+        if re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", blob, re.I):
+            return True
+        if re.search(rf"(?<![\u4e00-\u9fff]){re.escape(a)}(?![\u4e00-\u9fff])", blob):
+            return True
+    return False
 
 
-def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any]:
-    """Score current resume vs this JD only. Soft skills / 加分项不计入技术缺口。"""
+def _retrieve_match_signal(resume: dict[str, Any], jd: dict[str, Any]) -> float:
+    """可选：用知识库/JD 片段检索，估计岗位专业对齐度（0~1，缺省中性）。"""
+    try:
+        from offerpilot.rag.store import resume_chunk_store
+
+        role_bits = []
+        for k in ("stack", "must"):
+            role_bits.extend(str(x) for x in (jd.get(k) or [])[:6])
+        query = " ".join(role_bits)[:180]
+        if not query.strip():
+            return 0.5
+        # 用简历文本当“伪 user”检索岗位知识；无 user 隔离时走全局 knowledge/jd
+        hits = resume_chunk_store.retrieve(
+            user_id="__match__",
+            query=query,
+            top_k=3,
+            include_jd=True,
+            include_knowledge=True,
+            doc_types=["jd", "knowledge"],
+        )
+        if not hits:
+            return 0.5
+        blob = " ".join(
+            [str(x) for x in (resume.get("skills") or [])]
+            + [b for e in (resume.get("experiences") or []) for b in (e.get("bullets") or [])]
+            + [b for p in (resume.get("projects") or []) for b in (p.get("bullets") or [])]
+        ).lower()
+        overlap = 0
+        for h in hits:
+            t = (h.get("text") or h.get("document") or "").lower()
+            tokens = re.findall(r"[a-z][a-z0-9\+#\.]{2,}|[\u4e00-\u9fff]{2,6}", t)
+            hit_n = sum(1 for tok in tokens[:30] if tok in blob)
+            if hit_n >= 2:
+                overlap += 1
+        return max(0.2, min(0.85, 0.35 + 0.2 * overlap))
+    except Exception:
+        return 0.5
+
+
+def match_resume_jd(
+    resume: dict[str, Any],
+    jd: dict[str, Any],
+    *,
+    polish: bool = True,
+    retrieve: bool = True,
+) -> dict[str, Any]:
+    """Score current resume vs this JD only. Soft skills / 加分项不计入技术缺口。
+
+    收紧虚高：空目标不再给中性偏高分；缺口扣分；可选检索信号 + LLM 专业校准。
+    polish/retrieve 可关：差距图谱等只消费 gaps 时跳过慢路径。
+    """
     cleaned = _clean_jd_fields(jd)
     skill_set = _resume_skill_set(resume)
     blob = " ".join(
@@ -441,30 +507,38 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
         target = list(dict.fromkeys(target))
 
     hit = [t for t in target if _tech_covered(t, skill_set, blob)]
-    skill_score = (len(hit) / len(target)) if target else 0.5
+    # 无明确技术目标 → 低置信偏严，避免虚高
+    skill_score = (len(hit) / len(target)) if target else 0.28
 
     jd_years = cleaned.get("years")
     resume_years = resume.get("years")
     if jd_years is None or resume_years is None:
-        years_score = 0.6
+        years_score = 0.4
     else:
         diff = abs(float(resume_years) - float(jd_years))
-        years_score = max(0.0, 1.0 - diff / 5.0)
+        years_score = max(0.0, 1.0 - diff / 4.0)
 
     must_items = [str(m) for m in (cleaned.get("must") or []) if not _is_soft_skill(str(m))][:20]
     kw_hit = 0
     for m in must_items:
         techs = _extract_tech_tokens(m)
         if techs:
-            if any(_tech_covered(t, skill_set, blob) for t in techs):
+            # 要求覆盖该条 must 中的主要技术（全部命中才算）
+            if all(_tech_covered(t, skill_set, blob) for t in techs[:3]):
                 kw_hit += 1
             continue
         tokens = re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,20}|[\u4e00-\u9fff]{2,8}", m)
-        if any(tok.lower() in blob for tok in tokens[:4]):
+        # 至少 2 个实质 token 命中，单字/单片段不够
+        matched = sum(1 for tok in tokens[:6] if tok.lower() in blob)
+        if matched >= 2 or (len(tokens) == 1 and tokens[0].lower() in blob and len(tokens[0]) >= 4):
             kw_hit += 1
-    keyword_score = (kw_hit / len(must_items)) if must_items else 0.5
+    keyword_score = (kw_hit / len(must_items)) if must_items else 0.3
 
-    score = round(100 * (0.5 * skill_score + 0.2 * years_score + 0.3 * keyword_score))
+    retrieve_score = _retrieve_match_signal(resume, cleaned) if retrieve else 0.5
+    # 权重：技能 0.42 + 关键词/必备 0.33 + 年限 0.15 + 检索专业对齐 0.10
+    base = 0.42 * skill_score + 0.33 * keyword_score + 0.15 * years_score + 0.10 * retrieve_score
+    score = round(100 * base)
+
     gaps: list[dict[str, str]] = []
     for t in target:
         if _tech_covered(t, skill_set, blob):
@@ -481,20 +555,20 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
     for m in must_items:
         techs = _extract_tech_tokens(m)
         if techs:
-            if any(_tech_covered(t, skill_set, blob) for t in techs):
+            if all(_tech_covered(t, skill_set, blob) for t in techs[:3]):
                 continue
         else:
             tokens = re.findall(r"[A-Za-z][A-Za-z0-9\+#\.]{1,20}|[\u4e00-\u9fff]{2,8}", m)
-            if not tokens or any(tok.lower() in blob for tok in tokens[:4]):
+            matched = sum(1 for tok in tokens[:6] if tok.lower() in blob)
+            if matched >= 2 or (len(tokens) == 1 and tokens and tokens[0].lower() in blob and len(tokens[0]) >= 4):
                 continue
-        # 避免与已有 stack 缺口重复
         if techs and all(_display_tech(t) in {g["item"] for g in gaps} for t in techs):
             continue
         gaps.append(
             {
                 "type": "missing_must",
                 "item": m[:80],
-                "detail": "该任职要求在经历/项目描述中命中较弱，建议补充对应项目证据。",
+                "detail": "该任职要求在经历/项目描述中证据不足，建议补充可验证项目细节。",
             }
         )
 
@@ -507,13 +581,19 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
         seen.add(key)
         uniq.append(g)
 
-    if target and skill_score < 0.5:
+    # 缺口惩罚：每条 stack/must 缺口扣分，抑制虚高
+    miss_stack = sum(1 for g in uniq if g.get("type") == "missing_stack")
+    miss_must = sum(1 for g in uniq if g.get("type") == "missing_must")
+    penalty = min(35, miss_stack * 4 + miss_must * 5)
+    score = max(0, min(100, score - penalty))
+
+    if target and skill_score < 0.55:
         uniq.insert(
             0,
             {
                 "type": "weak_coverage",
                 "item": "skill_coverage",
-                "detail": f"必备技术覆盖率偏低（{skill_score:.0%}），优先补齐上方技术栈缺口。",
+                "detail": f"必备技术覆盖率偏低（{skill_score:.0%}），优先补齐技术栈缺口。",
             },
         )
 
@@ -527,40 +607,71 @@ def match_resume_jd(resume: dict[str, Any], jd: dict[str, Any]) -> dict[str, Any
             "skill": round(skill_score, 3),
             "years": round(years_score, 3),
             "keyword": round(keyword_score, 3),
+            "retrieve": round(retrieve_score, 3),
         },
         "gaps": uniq[:20],
-        "provider": "rules",
+        "provider": "rules+retrieve" if retrieve else "rules",
+        "penalty": penalty,
     }
 
     from offerpilot.services.llm import llm_ready, safe_chat_json
 
-    if llm_ready() and uniq:
+    if polish and llm_ready():
         polished = safe_chat_json(
             system=(
-                "用中文改写 gap.detail，保持 type/item 不变；不要把软技能写成技术缺口；"
-                "不要引入列表外技术。"
-                '输出 JSON：{"gaps":[{"type":str,"item":str,"detail":str}]}，条数与输入一致。'
+                "你是资深技术招聘评估官。根据简历摘要与 JD、规则初分与缺口，给出更专业的匹配分。"
+                "原则：宁严勿松；仅有名词堆砌但无项目证据应明显压分；"
+                "校准分一般不高于规则分+5，且若缺口较多应低于规则分。"
+                "输出 JSON："
+                '{"score":0-100,"gaps":[{"type":str,"item":str,"detail":str}],'
+                '"rationale":str}'
             ),
-            user=str({"score": score, "gaps": uniq[:12]})[:6000],
+            user=str(
+                {
+                    "rule_score": score,
+                    "breakdown": out["breakdown"],
+                    "gaps": uniq[:12],
+                    "resume": {
+                        "skills": (resume.get("skills") or [])[:16],
+                        "years": resume.get("years"),
+                        "projects": (resume.get("projects") or [])[:3],
+                    },
+                    "jd": {
+                        "must": cleaned.get("must"),
+                        "stack": cleaned.get("stack"),
+                        "years": cleaned.get("years"),
+                    },
+                }
+            )[:8000],
         )
-        if isinstance(polished, dict) and isinstance(polished.get("gaps"), list) and polished["gaps"]:
-            refined = []
-            for g in polished["gaps"][:20]:
-                if not isinstance(g, dict):
-                    continue
-                item = str(g.get("item") or "")[:120]
-                if _is_soft_skill(item):
-                    continue
-                from offerpilot.services.plain_text import to_chat_plain
+        if isinstance(polished, dict):
+            try:
+                llm_score = int(polished.get("score"))
+                # 钳制：最多比规则分高 5，最低可压到规则分-25
+                lo = max(0, score - 25)
+                hi = min(100, score + 5)
+                out["score"] = max(lo, min(hi, llm_score))
+                out["provider"] = "rules+retrieve+llm"
+                out["llm_rationale"] = str(polished.get("rationale") or "")[:240]
+            except (TypeError, ValueError):
+                pass
+            if isinstance(polished.get("gaps"), list) and polished["gaps"]:
+                refined = []
+                for g in polished["gaps"][:20]:
+                    if not isinstance(g, dict):
+                        continue
+                    item = str(g.get("item") or "")[:120]
+                    if _is_soft_skill(item):
+                        continue
+                    from offerpilot.services.plain_text import to_chat_plain
 
-                refined.append(
-                    {
-                        "type": str(g.get("type") or "gap"),
-                        "item": item,
-                        "detail": to_chat_plain(str(g.get("detail") or ""))[:240],
-                    }
-                )
-            if refined:
-                out["gaps"] = refined
-                out["provider"] = "rules+llm"
+                    refined.append(
+                        {
+                            "type": str(g.get("type") or "gap"),
+                            "item": item,
+                            "detail": to_chat_plain(str(g.get("detail") or ""))[:240],
+                        }
+                    )
+                if refined:
+                    out["gaps"] = refined
     return out

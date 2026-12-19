@@ -209,6 +209,185 @@ def score_answer(
     }
 
 
+MAX_ROUNDS = 5
+
+
+def _resume_brief(resume: dict[str, Any]) -> dict[str, Any]:
+    projects = []
+    for p in (resume.get("projects") or [])[:3]:
+        if isinstance(p, dict):
+            projects.append(
+                {
+                    "name": p.get("name"),
+                    "bullets": (p.get("bullets") or [])[:3],
+                }
+            )
+    exps = []
+    for e in (resume.get("experiences") or [])[:3]:
+        if isinstance(e, dict):
+            exps.append(
+                {
+                    "company": e.get("company"),
+                    "title": e.get("title"),
+                    "bullets": (e.get("bullets") or [])[:2],
+                }
+            )
+    return {
+        "skills": (resume.get("skills") or [])[:12],
+        "projects": projects,
+        "experiences": exps,
+        "education": (resume.get("education") or [])[:2],
+    }
+
+
+def _jd_brief(jd: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "must": (jd.get("must") or [])[:8],
+        "stack": (jd.get("stack") or [])[:8],
+        "plus": (jd.get("plus") or [])[:6],
+        "implicit": (jd.get("implicit") or [])[:4],
+        "years": jd.get("years"),
+    }
+
+
+def _history_brief(rounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for r in rounds:
+        item = {
+            "index": r.get("index"),
+            "track": r.get("track"),
+            "q": r.get("q"),
+            "a": (r.get("a") or "")[:1200],
+        }
+        if r.get("scores"):
+            item["scores"] = r.get("scores")
+        out.append(item)
+    return out
+
+
+def gen_opening_question(
+    resume: dict[str, Any],
+    jd: dict[str, Any],
+    *,
+    role_hint: str | None = None,
+    difficulty: str = "medium",
+) -> dict[str, Any]:
+    """精出开场第一题：贴合简历×岗位交叉点，只返回一题。"""
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
+    role = role_hint or "目标岗位"
+    if llm_ready():
+        data = safe_chat_json(
+            system=(
+                "你是严谨、有经验的技术面试官，正在设计【开场第一题】。"
+                "目标：精准、个性化，且保持面试官主导权。"
+                "必须：1) 交叉简历与 JD，锚定岗位最关键能力缺口或强相关项目；"
+                "2) 问题具体到技术点/场景，避免自我介绍、空泛软题；"
+                "3) 只出 1 题，可深挖但不要一次规划多题；"
+                "4) 体现面试官思维：检验真实性、深度与边界，而非讨好候选人。"
+                "输出 JSON："
+                '{"track":"tech|project|behavior","q":str,"keywords":[str],'
+                '"rationale":str}'
+            ),
+            user=str(
+                {
+                    "role": role,
+                    "difficulty": difficulty,
+                    "resume": _resume_brief(resume),
+                    "jd": _jd_brief(jd),
+                }
+            )[:9000],
+        )
+        if isinstance(data, dict) and data.get("q"):
+            return {
+                "index": 1,
+                "track": data.get("track") or "project",
+                "q": str(data["q"]).strip(),
+                "keywords": data.get("keywords") or [],
+                "rationale": str(data.get("rationale") or ""),
+                "degraded": False,
+                "provider": "deepseek",
+            }
+
+    plan = build_question_plan(resume, jd, difficulty=difficulty, role_hint=role)
+    first = dict(plan[0])
+    first["index"] = 1
+    first.pop("followup_prompt", None)
+    first["degraded"] = True
+    first["provider"] = "rules"
+    return first
+
+
+def gen_next_question(
+    resume: dict[str, Any],
+    jd: dict[str, Any],
+    rounds: list[dict[str, Any]],
+    *,
+    role_hint: str | None = None,
+    difficulty: str = "medium",
+    max_rounds: int = MAX_ROUNDS,
+) -> dict[str, Any]:
+    """融合已答上下文，生成下一题（可追问或转向未覆盖能力）。"""
+    from offerpilot.services.llm import llm_ready, safe_chat_json
+
+    role = role_hint or "目标岗位"
+    next_index = len(rounds) + 1
+    if llm_ready():
+        data = safe_chat_json(
+            system=(
+                "你是严谨的技术面试官，根据完整问答上下文生成【下一题】（只出 1 题）。"
+                f"本场共 {max_rounds} 轮，现在是第 {next_index} 题。"
+                "面试官思维（必须遵守）："
+                "1) 个性化：引用候选人上一答中的具体技术/结果/口径，但不被其叙事牵着走；"
+                "2) 主导议程：若回答偏浅、回避难点或跑题，用追问压实证据；"
+                "   若已充分，则主动切到 JD 尚未覆盖的关键能力（换轨要自然）；"
+                "3) 精准：一次只考一个核心点，题干短而具体，可验证真伪与深度；"
+                "4) 禁止：重复已问、顺着吹捧、空泛「还有吗」、一次抛多个无关问题。"
+                "输出 JSON："
+                '{"track":"tech|project|behavior","q":str,"keywords":[str],'
+                '"rationale":str}'
+            ),
+            user=str(
+                {
+                    "role": role,
+                    "difficulty": difficulty,
+                    "resume": _resume_brief(resume),
+                    "jd": _jd_brief(jd),
+                    "dialogue": _history_brief(rounds),
+                    "next_index": next_index,
+                    "max_rounds": max_rounds,
+                    "interviewer_goal": "评估是否胜任该岗位，而非陪聊",
+                }
+            )[:12000],
+        )
+        if isinstance(data, dict) and data.get("q"):
+            return {
+                "index": next_index,
+                "track": data.get("track") or "tech",
+                "q": str(data["q"]).strip(),
+                "keywords": data.get("keywords") or [],
+                "rationale": str(data.get("rationale") or ""),
+                "degraded": False,
+                "provider": "deepseek",
+            }
+
+    plan = build_question_plan(resume, jd, difficulty="hard", role_hint=role)
+    fallback = plan[min(next_index - 1, len(plan) - 1)]
+    last_a = (rounds[-1].get("a") or "") if rounds else ""
+    hint = last_a[:40].replace("\n", " ") if last_a else ""
+    q = fallback.get("q") or f"请继续结合「{role}」补充你刚才提到的关键细节。"
+    if hint:
+        q = f"你刚才提到「{hint}…」。请结合岗位要求，展开说明其中最关键的技术决策与结果。"
+    return {
+        "index": next_index,
+        "track": fallback.get("track") or "tech",
+        "q": q,
+        "keywords": fallback.get("keywords") or [],
+        "degraded": True,
+        "provider": "rules",
+    }
+
+
 def summarize_rounds(rounds: list[dict[str, Any]]) -> dict[str, Any]:
     scored = [r for r in rounds if r.get("scores")]
     if not scored:
@@ -259,68 +438,24 @@ def apply_answer(
     rounds: list[dict[str, Any]],
     answer: str,
     *,
-    awaiting_followup: bool,
     current_index: int,
+    resume: dict[str, Any] | None = None,
+    jd: dict[str, Any] | None = None,
+    role_hint: str | None = None,
+    difficulty: str = "medium",
+    max_rounds: int = MAX_ROUNDS,
 ) -> dict[str, Any]:
-    """Advance interview state. Returns updated fields."""
+    """记录作答并评分；若未满 max_rounds，融合上下文生成下一题。"""
     if current_index < 0 or current_index >= len(rounds):
         return {"error": "无当前题目"}
     cur = dict(rounds[current_index])
+    if cur.get("a"):
+        return {"error": "本题已作答"}
     text = (answer or "").strip()
     if not text:
         return {"error": "答案不能为空"}
 
-    if awaiting_followup:
-        cur["followup_a"] = text
-        scored = score_answer(
-            (cur.get("a") or "") + "\n" + text,
-            cur.get("keywords") or [],
-            question=cur.get("q"),
-        )
-        cur["scores"] = scored["scores"]
-        cur["advice"] = scored["advice"]
-        rounds[current_index] = cur
-        next_index = current_index + 1
-        done_questions = next_index >= len(rounds)
-        next_q = None if done_questions else rounds[next_index].get("q")
-        cur["degraded"] = bool(scored.get("degraded"))
-        if scored.get("degraded_reason"):
-            cur["degraded_reason"] = scored.get("degraded_reason")
-        return {
-            "rounds": rounds,
-            "current_index": next_index if not done_questions else current_index,
-            "awaiting_followup": False,
-            "phase": "finished_questions" if done_questions else "question",
-            "question": next_q,
-            "followup": None,
-            "last_scores": scored["scores"],
-            "last_advice": scored["advice"],
-            "degraded": bool(scored.get("degraded")),
-            "degraded_reason": scored.get("degraded_reason"),
-        }
-
     cur["a"] = text
-    followup = cur.get("followup_prompt")
-    # trigger followup when answer is thin
-    need_fu = bool(followup) and (
-        len(text) < 80
-        or score_answer(text, cur.get("keywords"), question=cur.get("q")).get("avg", 0) < 3.2
-    )
-    if need_fu:
-        cur["followup"] = followup
-        rounds[current_index] = cur
-        return {
-            "rounds": rounds,
-            "current_index": current_index,
-            "awaiting_followup": True,
-            "phase": "followup",
-            "question": cur.get("q"),
-            "followup": followup,
-            "last_scores": None,
-            "last_advice": "请再补充一层追问后再评分",
-            "degraded": False,
-        }
-
     scored = score_answer(text, cur.get("keywords") or [], question=cur.get("q"))
     cur["scores"] = scored["scores"]
     cur["advice"] = scored["advice"]
@@ -328,18 +463,52 @@ def apply_answer(
     if scored.get("degraded_reason"):
         cur["degraded_reason"] = scored.get("degraded_reason")
     rounds[current_index] = cur
-    next_index = current_index + 1
-    done_questions = next_index >= len(rounds)
-    next_q = None if done_questions else rounds[next_index].get("q")
+
+    answered_n = len([r for r in rounds if r.get("a")])
+    if answered_n >= max_rounds:
+        return {
+            "rounds": rounds,
+            "current_index": current_index,
+            "awaiting_followup": False,
+            "phase": "finished_questions",
+            "question": None,
+            "followup": None,
+            "last_scores": scored["scores"],
+            "last_advice": scored["advice"],
+            "degraded": bool(scored.get("degraded")),
+            "degraded_reason": scored.get("degraded_reason"),
+        }
+
+    nxt = gen_next_question(
+        resume or {},
+        jd or {},
+        rounds,
+        role_hint=role_hint,
+        difficulty=difficulty,
+        max_rounds=max_rounds,
+    )
+    rounds.append(
+        {
+            "index": int(nxt.get("index") or len(rounds) + 1),
+            "track": nxt.get("track") or "tech",
+            "q": nxt.get("q") or "",
+            "keywords": nxt.get("keywords") or [],
+            "rationale": nxt.get("rationale") or "",
+            "degraded": bool(nxt.get("degraded")),
+            "provider": nxt.get("provider"),
+        }
+    )
+    next_index = len(rounds) - 1
     return {
         "rounds": rounds,
-        "current_index": next_index if not done_questions else current_index,
+        "current_index": next_index,
         "awaiting_followup": False,
-        "phase": "finished_questions" if done_questions else "question",
-        "question": next_q,
+        "phase": "question",
+        "question": rounds[next_index].get("q"),
         "followup": None,
         "last_scores": scored["scores"],
         "last_advice": scored["advice"],
-        "degraded": bool(scored.get("degraded")),
+        "degraded": bool(scored.get("degraded") or nxt.get("degraded")),
         "degraded_reason": scored.get("degraded_reason"),
+        "next_provider": nxt.get("provider"),
     }

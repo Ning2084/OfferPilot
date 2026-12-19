@@ -130,18 +130,28 @@ load_profile → route_intent
 | GET | `/api/jd/{id}` | 详情 |
 | POST | `/api/jd/match` | `{ resume_id?, jd_id? }` 或 `{ resume_id?, raw_text, title?, company? }` |
 
-### 6.3 分数公式（首期）
+### 6.3 分数公式（收紧虚高，2026-12-18）
 
-- `skill_score`：命中 stack∪must 比例  
-- `years_score`：简历 years 与 JD years 接近度（缺省 0.6）  
-- `keyword_score`：must 词在经历/项目文本中的命中率  
-- `score = round(100 * (0.5*skill + 0.2*years + 0.3*keyword))`
+- `skill_score`：stack∪must 技术覆盖（更严命中；无目标时偏低）  
+- `keyword_score`：must 证据（多 token / 全技术命中）  
+- `years_score`：年限接近（缺省 0.4）  
+- `retrieve`：知识库/JD 检索对齐（可选）  
+- 缺口惩罚：`missing_stack/must` 扣分  
+- 可选 LLM 专业校准（宁严勿松，钳制在规则分附近）  
+- `score ≈ 100*(0.42*skill+0.33*keyword+0.15*years+0.10*retrieve) - penalty`
 
 ---
 
 ## 7. 前端
 
-`/jd`：JD 文本框、简历选择、解析/匹配结果（分+breakdown+gaps）、历史 JD、简化对话区。工作台卡片解禁。
+`/jd`：简历匹配 / 粘贴匹配 / 匹配结果；历史 JD。工作台卡片解禁。
+
+### 7.1 岗位出题（与模拟面试分离）
+
+- 匹配结果同行右侧按钮：**岗位出题** → `/jd/questions`
+- **仅岗出题**：`POST /api/jd/gen-questions`（`jd_id` + 难度）；LLM / 检索 / 规则，**不读简历**
+- 同页可另启 **模拟面试**（简历+岗位 → `/api/interview/start` → `/interview`）
+- 详见提案 `20261218-interview-jd-questions-rewrite-proposal.md`
 
 ---
 

@@ -149,12 +149,22 @@ def _arm_c_graph(case: dict[str, Any]) -> dict[str, Any]:
             "error_info": {},
             "degraded": False,
         }
+        from offerpilot.observability.langsmith_setup import graph_run_config
+
         graph = get_graph()
         final: dict[str, Any] = {}
         tool_rounds = 0
-        for event in graph.stream(
-            state, {"configurable": {"thread_id": thread_id}}, stream_mode="updates"
-        ):
+        eval_cfg = graph_run_config(
+            thread_id,
+            run_name=f"eval_arm_c:{case.get('id', 'x')}",
+            tags=["offerpilot", "eval", "agent"],
+            metadata={
+                "user_id": state["user_id"],
+                "case_id": case.get("id"),
+                "arm": "C_graph",
+            },
+        )
+        for event in graph.stream(state, eval_cfg, stream_mode="updates"):
             for update in event.values():
                 if isinstance(update, dict):
                     final.update(update)
