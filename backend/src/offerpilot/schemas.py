@@ -56,11 +56,17 @@ class ResumeJSON(BaseModel):
     user_id: str
     version: int
     name: str | None = None
+    age: int | None = None
+    gender: str | None = None
+    phone: str | None = None
+    email: str | None = None
     target_role: str | None = None
     years: float | None = None
     educations: list[Education] = Field(default_factory=list)
     experiences: list[Experience] = Field(default_factory=list)
+    internships: list[Experience] = Field(default_factory=list)
     projects: list[ProjectItem] = Field(default_factory=list)
+    awards: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     parse_warnings: list[str] = Field(default_factory=list)
     source_file: str = ""
@@ -91,6 +97,10 @@ class ResumeListItem(BaseModel):
     version: int
     created_at: datetime
     name: str | None = None
+    label: str = ""
+    original_filename: str | None = None
+    age: int | None = None
+    education_summary: str | None = None
     parse_warning_count: int = 0
     issue_count: int = 0
 
@@ -113,10 +123,86 @@ class UploadResponse(BaseModel):
     diagnosis: dict[str, Any]
 
 
+class JdCreateRequest(BaseModel):
+    raw_text: str = Field(min_length=1)
+    title: str | None = None
+    company: str | None = None
+
+
+class JdMatchRequest(BaseModel):
+    resume_id: UUID | None = None
+    jd_id: UUID | None = None
+    raw_text: str | None = None
+    title: str | None = None
+    company: str | None = None
+
+
+class JdListItem(BaseModel):
+    jd_id: UUID
+    title: str | None = None
+    company: str | None = None
+    created_at: datetime
+    low_confidence: bool = False
+    stack_count: int = 0
+    match_score: float | int | None = None
+    matched_resume_id: UUID | str | None = None
+    gap_count: int = 0
+
+
+class JdDetail(BaseModel):
+    jd_id: UUID
+    user_id: UUID
+    title: str | None = None
+    company: str | None = None
+    raw_text: str
+    parsed: dict[str, Any]
+    created_at: datetime
+
+
+class JdMatchResponse(BaseModel):
+    jd_id: UUID | None = None
+    resume_id: UUID
+    parsed: dict[str, Any]
+    match: dict[str, Any]
+    title: str | None = None
+
+
+class JdSuggestItem(BaseModel):
+    title: str
+    jd_id: UUID | None = None
+    raw_text: str
+    parsed: dict[str, Any]
+    match: dict[str, Any]
+
+
+class JdSuggestResponse(BaseModel):
+    resume_id: UUID
+    suggestions: list[JdSuggestItem]
+
+
+class JdGenQuestionsRequest(BaseModel):
+    jd_id: UUID
+    difficulty: str = Field(default="medium", pattern="^(easy|medium|hard)$")
+    n: int = Field(default=4, ge=1, le=8)
+
+
+class JdGenQuestionsResponse(BaseModel):
+    jd_id: UUID
+    role: str | None = None
+    questions: list[dict[str, Any]]
+    total: int = 0
+    degraded: bool = False
+    provider: str | None = None
+    evidence: list[str] = Field(default_factory=list)
+
+
 class ChatRequest(BaseModel):
     query: str
     thread_id: str | None = None
     resume_id: UUID | None = None
+    jd_id: UUID | None = None
+    jd_text: str | None = None
+    intent_hint: str | None = None
 
 
 class ChatResumeRequest(BaseModel):
@@ -127,6 +213,27 @@ class ChatResumeRequest(BaseModel):
 class ProfileOut(BaseModel):
     payload: dict[str, Any]
     summary: str
+    memories: list[dict[str, Any]] = []
+
+
+class ProfilePatch(BaseModel):
+    # Legacy flat fields (still accepted; normalized into SOP 7.2)
+    target_role: str | None = None
+    salary_city: str | None = None
+    salary_ask: float | None = None
+    preference_note: str | None = None
+    target_stack: list[str] | None = None
+    # SOP §7.2
+    target_roles: list[str] | None = None
+    skills: dict[str, str] | None = None
+    years: float | None = None
+    education: dict[str, Any] | None = None
+    location_pref: list[str] | None = None
+    salary_expect: dict[str, Any] | None = None
+    constraints: list[str] | None = None
+    stage: str | None = None
+    rejected_directions: list[str] | None = None
+    pending: list[str] | None = None
 
 
 class HealthOut(BaseModel):
