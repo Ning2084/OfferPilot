@@ -22,13 +22,13 @@ from offerpilot.schemas import (
     JdSuggestResponse,
 )
 from offerpilot.security import get_current_user
-from offerpilot.services.job_questions import gen_job_questions
 from offerpilot.services.jd_analyze import (
     analyze_jd,
     extract_job_title,
     match_resume_jd,
     suggest_roles_for_resume,
 )
+from offerpilot.services.job_questions import gen_job_questions
 from offerpilot.services.workspace import attach_match_snapshot, extract_match_snapshot, matched_resume_id
 from offerpilot.tools.internal import run_tool
 
