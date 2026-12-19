@@ -53,8 +53,9 @@
 ### 2.4 降级
 
 - 缺简历或 JD → 明确引导 `/resume` 或 `/jd`  
-- 图谱无节点 → 关键词对比链，标注 `degraded=graph_fallback`  
-- 无 LLM：全程规则/图查询可跑  
+- 默认 LLM 资深视角选核心链路（≈30s）；失败则静默规则种子链（前端不展示「降级」文案）  
+- 图以资深节点为中心：保留资深↔资深与已有→资深边；与资深无关的简历基础节点不上图；无孤立点  
+- 无 LLM：规则/图查询仍可跑  
 
 ---
 
@@ -152,7 +153,7 @@ skill_edge(src_id, dst_id, rel, weight, evidence, PK(src,dst,rel))
 }
 ```
 
-强化（2026-12-18）：消费 `match.gaps` 提升 must/stack 优先级；前置链仅 `requires`；禁止捏造高置信边；RAG 证据 + LLM 输出 `learning_path`。
+强化（2026-12-19）：默认 LLM（资深视角，timeout≈30s）生成 `senior_chain` + 可执行建议；资深节点无 have 也保留；仅展示与资深链路有连线的 have；取消用户可见关键词降级链。
 
 ### 5.3 API
 

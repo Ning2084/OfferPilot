@@ -181,6 +181,7 @@ export function ResumePage() {
   const [degradedReason, setDegradedReason] = useState<string | null>(null)
   const chatScrollRef = useRef<HTMLDivElement | null>(null)
   const [pickName, setPickName] = useState('')
+  const [formatError, setFormatError] = useState('')
   const [rewriteDiff, setRewriteDiff] = useState<
     { before: string; after: string; changed?: boolean; section?: string; index?: number; bullet_index?: number }[]
   >([])
@@ -200,19 +201,47 @@ export function ResumePage() {
     queryFn: () => api<ResumeDetail>(`/api/resume/${activeId}`),
   })
 
-  /** 打开当前简历预览（DB 有结构化结果即可进入后续模块） */
-  function openResumePreview(resumeId: string) {
-    setSelectedId(resumeId)
-    setActiveResumeId(resumeId)
-    setWorkspaceTab('preview')
-  }
-
-  /** 上传 / 改写确认 / 重新分析后切换到对应页 */
+  /** 缓存就绪后再切 tab，避免先跳转再空白等待 */
   function markResumeReady(resumeId: string, tab: WorkspaceTab = 'preview') {
     setSelectedId(resumeId)
     setActiveResumeId(resumeId)
     setWorkspaceTab(tab)
-    qc.invalidateQueries({ queryKey: ['workspace'] })
+    void qc.invalidateQueries({ queryKey: ['workspace'] })
+  }
+
+  function seedResumeDetail(data: UploadResponse | ResumeDetail) {
+    const detailData: ResumeDetail = {
+      resume_id: data.resume_id,
+      user_id: data.user_id,
+      version: data.version,
+      source_file:
+        'source_file' in data && typeof data.source_file === 'string'
+          ? data.source_file
+          : String((data.parsed as Record<string, unknown>)?.original_filename || ''),
+      parsed: data.parsed,
+      diagnosis: data.diagnosis,
+      created_at:
+        'created_at' in data && typeof data.created_at === 'string'
+          ? data.created_at
+          : new Date().toISOString(),
+    }
+    qc.setQueryData(['resume', data.resume_id], detailData)
+  }
+
+  /** 打开历史简历：先拉详情，有数据再进预览 */
+  async function openResumePreview(resumeId: string) {
+    setSelectedId(resumeId)
+    setActiveResumeId(resumeId)
+    try {
+      await qc.fetchQuery({
+        queryKey: ['resume', resumeId],
+        queryFn: () => api<ResumeDetail>(`/api/resume/${resumeId}`),
+      })
+      setWorkspaceTab('preview')
+      void qc.invalidateQueries({ queryKey: ['workspace'] })
+    } catch {
+      // 保持在当前 tab；错误由 detail / 列表交互体现
+    }
   }
 
   const upload = useMutation({
@@ -222,21 +251,31 @@ export function ResumePage() {
       return api<UploadResponse>('/api/resume/upload', { method: 'POST', body: fd })
     },
     onSuccess: (data) => {
+      // 上传响应已含结构化结果：先写入缓存再跳转，避免预览空白闪烁
+      seedResumeDetail(data)
       markResumeReady(data.resume_id, 'preview')
-      qc.invalidateQueries({ queryKey: ['resumes'] })
-      qc.invalidateQueries({ queryKey: ['resume'] })
+      void qc.invalidateQueries({ queryKey: ['resumes'] })
     },
   })
 
   const rediagnose = useMutation({
     mutationFn: async () => {
       if (!activeId) throw new Error('请先上传或打开一份简历预览')
-      return api(`/api/resume/${activeId}/diagnose`, { method: 'POST' })
+      return api<ResumeDetail['diagnosis']>(`/api/resume/${activeId}/diagnose`, { method: 'POST' })
     },
-    onSuccess: () => {
-      if (activeId) markResumeReady(activeId, 'issues')
-      qc.invalidateQueries({ queryKey: ['resume', activeId] })
-      qc.invalidateQueries({ queryKey: ['resumes'] })
+    onSuccess: async (diagnosis) => {
+      if (!activeId) return
+      const prev = qc.getQueryData<ResumeDetail>(['resume', activeId])
+      if (prev) {
+        qc.setQueryData(['resume', activeId], { ...prev, diagnosis })
+      } else {
+        await qc.fetchQuery({
+          queryKey: ['resume', activeId],
+          queryFn: () => api<ResumeDetail>(`/api/resume/${activeId}`),
+        })
+      }
+      markResumeReady(activeId, 'issues')
+      void qc.invalidateQueries({ queryKey: ['resumes'] })
     },
   })
 
@@ -264,11 +303,18 @@ export function ResumePage() {
         body: JSON.stringify({ diff: rewriteDiff }),
       })
     },
-    onSuccess: (data) => {
-      markResumeReady(data.resume_id, 'preview')
+    onSuccess: async (data) => {
       setRewriteDiff([])
-      qc.invalidateQueries({ queryKey: ['resumes'] })
-      qc.invalidateQueries({ queryKey: ['resume'] })
+      try {
+        await qc.fetchQuery({
+          queryKey: ['resume', data.resume_id],
+          queryFn: () => api<ResumeDetail>(`/api/resume/${data.resume_id}`),
+        })
+      } catch {
+        /* still jump; preview may refetch */
+      }
+      markResumeReady(data.resume_id, 'preview')
+      void qc.invalidateQueries({ queryKey: ['resumes'] })
     },
   })
 
@@ -292,7 +338,10 @@ export function ResumePage() {
 
   const issues = detail.data?.diagnosis?.issues || []
   const warnings = ((detail.data?.parsed?.parse_warnings as string[] | undefined) || []).filter(
-    (w) => !/DeepSeek|结构化解析|文本来源：OCR|winocr|scale=/i.test(w),
+    (w) =>
+      !/DeepSeek|结构化解析|文本来源|OCR|winocr|scale=|pdf.?文本层|text-?layer|docx|子进程|max_pages/i.test(
+        w,
+      ),
   )
   const parsedPreview = useMemo((): ParsedPreview | null => {
     if (!detail.data?.parsed) return null
@@ -442,19 +491,26 @@ export function ResumePage() {
             <label className={`file-drop${upload.isPending ? ' busy' : ''}`}>
               <input
                 type="file"
-                accept=".pdf,.docx,.doc"
+                accept=".pdf,application/pdf"
                 disabled={upload.isPending}
                 onChange={(e) => {
                   const f = e.target.files?.[0]
                   setPickName(f?.name || '')
-                  if (f) upload.mutate(f)
                   e.target.value = ''
+                  if (!f) return
+                  if (!f.name.toLowerCase().endsWith('.pdf')) {
+                    setFormatError('格式错误：仅支持 PDF 文件')
+                    return
+                  }
+                  setFormatError('')
+                  upload.mutate(f)
                 }}
               />
               <span className="file-drop-icon" aria-hidden />
-              <span className="file-drop-title">{upload.isPending ? '正在解析…' : '点击选择简历文件'}</span>
-              <span className="file-drop-sub">{pickName || '支持 PDF / DOCX，未选择文件'}</span>
+              <span className="file-drop-title">{upload.isPending ? '正在解析…' : '点击选择简历 PDF'}</span>
+              <span className="file-drop-sub">{pickName || '仅支持 PDF，未选择文件'}</span>
             </label>
+            {formatError && <p className="error">{formatError}</p>}
             {upload.isError && <p className="error">{(upload.error as Error).message}</p>}
 
             <div className="match-recent">
@@ -514,7 +570,9 @@ export function ResumePage() {
 
         {workspaceTab === 'preview' && (
           <>
-            {!detail.data ? (
+            {!detail.data && (detail.isLoading || detail.isFetching) ? (
+              <p className="muted">正在加载结构化预览…</p>
+            ) : !detail.data ? (
               <p className="muted">请先上传，或点击当前简历记录进入结构化预览。</p>
             ) : (
               <>

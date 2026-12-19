@@ -244,10 +244,17 @@ def _generate_node_raw(state: GraphState) -> dict:
                 )
                 for ft in (g.get("fix_targets") or [])[:1]:
                     lines.append(f"   · {ft}")
-        if gap.get("warnings"):
-            lines.append("说明：" + "；".join(gap.get("warnings") or []))
-        if gap.get("degraded") or state.get("degraded"):
-            lines.append(f"（降级：{state.get('degraded_reason') or 'graph_fallback'}）")
+        user_warnings = [
+            w
+            for w in (gap.get("warnings") or [])
+            if w
+            and not re.search(
+                r"降级|关键词差距|图谱无匹配|已跳过孤立|归并到相关图谱",
+                str(w),
+            )
+        ]
+        if user_warnings:
+            lines.append("说明：" + "；".join(user_warnings))
 
         rule_answer = "\n".join(lines)
         settings = get_settings()

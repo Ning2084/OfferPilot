@@ -250,8 +250,11 @@ async def upload_resume(
 ) -> UploadResponse:
     log = logging.getLogger("offerpilot.resume")
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in {".pdf", ".docx", ".doc"}:
-        raise HTTPException(status_code=400, detail={"code": "E_VALIDATION", "message": "仅支持 PDF/DOCX"})
+    if suffix != ".pdf":
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "E_VALIDATION", "message": "格式错误：仅支持 PDF 文件"},
+        )
 
     settings = get_settings()
     resume_id = uuid.uuid4()

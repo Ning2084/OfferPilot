@@ -18,29 +18,30 @@ _OCR_WORKER = Path(__file__).resolve().parent / "ocr_worker_main.py"
 
 
 def _ocr_extra_installed() -> bool:
+    """True if optional Windows winocr is importable."""
     try:
         import importlib.util
 
-        return (
-            importlib.util.find_spec("rapidocr_onnxruntime") is not None
-            or importlib.util.find_spec("winocr") is not None
-        )
+        return sys.platform == "win32" and importlib.util.find_spec("winocr") is not None
     except Exception:  # noqa: BLE001
         return False
 
 
-def _pdf_ocr_text(path: Path) -> tuple[str, list[str]]:
-    """Primary path: render PDF pages → RapidOCR in a subprocess (Windows-safe)."""
-    warnings: list[str] = []
+def _pdf_ocr_text(path: Path) -> tuple[str, str]:
+    """Default PDF path: render pages → winocr (Windows). Returns (text, source_tag)."""
     settings = get_settings()
     if not getattr(settings, "resume_ocr_enabled", True):
-        return "", ["OCR 已关闭（RESUME_OCR_ENABLED=0）"]
+        logger.info("resume OCR disabled")
+        return "", "ocr_disabled"
     if not _ocr_extra_installed():
-        return "", ["OCR 引擎未安装，请执行：uv sync --extra ocr"]
+        logger.info("resume OCR unavailable (need Windows winocr)")
+        return "", "ocr_unavailable"
 
-    scale = float(getattr(settings, "resume_ocr_dpi_scale", 2.0) or 2.0)
+    scale = float(getattr(settings, "resume_ocr_dpi_scale", 1.5) or 1.5)
     scale = max(1.0, min(scale, 3.5))
-    req = {"path": str(path.resolve()), "scale": scale}
+    max_pages = int(getattr(settings, "resume_ocr_max_pages", 6) or 6)
+    max_pages = max(1, min(max_pages, 30))
+    req = {"path": str(path.resolve()), "scale": scale, "max_pages": max_pages}
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     try:
@@ -48,110 +49,104 @@ def _pdf_ocr_text(path: Path) -> tuple[str, list[str]]:
             [sys.executable, str(_OCR_WORKER)],
             input=json.dumps(req, ensure_ascii=False).encode("utf-8"),
             capture_output=True,
-            timeout=120.0,
+            timeout=90.0,
             env=env,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return "", ["OCR 超时（120s），已准备降级 PDF 文本层"]
+        logger.warning("resume OCR timeout")
+        return "", "ocr_timeout"
     except Exception as exc:  # noqa: BLE001
         logger.warning("OCR subprocess failed to start: %s", exc)
-        return "", [f"OCR 子进程启动失败：{exc}"]
+        return "", "ocr_start_failed"
 
     if proc.returncode != 0 and not (proc.stdout or b"").strip():
         err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
-        return "", [f"OCR 子进程异常退出（code={proc.returncode}）{('：' + err) if err else ''}"]
+        logger.warning("OCR subprocess exit %s: %s", proc.returncode, err)
+        return "", "ocr_exit_error"
 
     try:
         payload = json.loads((proc.stdout or b"{}").decode("utf-8"))
     except Exception:  # noqa: BLE001
-        return "", ["OCR 子进程返回非 JSON，已准备降级"]
+        logger.warning("OCR subprocess returned non-JSON")
+        return "", "ocr_bad_json"
 
     if not payload.get("ok"):
-        return "", [f"OCR 失败：{payload.get('error') or 'unknown'}"]
+        logger.warning("OCR failed: %s", payload.get("error") or "unknown")
+        return "", "ocr_failed"
 
     text = str(payload.get("text") or "").strip()
-    engine = str(payload.get("engine") or "ocr")
-    if text:
-        warnings.append(f"文本来源：OCR（{engine} 子进程，scale={scale:g}）")
-    else:
-        warnings.append("OCR 未识别到有效文字")
-    return text, warnings
+    engine = str(payload.get("engine") or "winocr")
+    fmt = str(payload.get("format") or "text")
+    logger.info(
+        "resume OCR ok engine=%s format=%s chars=%d scale=%g max_pages=%d truncated=%s",
+        engine,
+        fmt,
+        len(text),
+        scale,
+        max_pages,
+        bool(payload.get("truncated_pages")),
+    )
+    return text, f"ocr:{engine}:{fmt}"
 
 
-def _pdf_text_layer(path: Path) -> tuple[str, list[str]]:
-    """Fallback: PyMuPDF embedded text layer (non-OCR)."""
-    warnings: list[str] = []
+def _pdf_text_layer(path: Path) -> tuple[str, str]:
+    """Fallback: PyMuPDF text layer → heuristic Markdown (no word boxes)."""
     import fitz
+
+    from offerpilot.services.ocr_layout_md import plain_lines_to_markdown
 
     doc = fitz.open(path)
     try:
         parts = [page.get_text() for page in doc]
     finally:
         doc.close()
-    text = "\n".join(parts).strip()
-    if text:
-        warnings.append("文本来源：PDF 文本层")
-    if len(text) < 40:
-        warnings.append("PDF 文本层过少，可能为扫描件")
-    return text, warnings
-
-
-def _docx_text(path: Path) -> tuple[str, list[str]]:
-    from docx import Document
-
-    doc = Document(str(path))
-    text = "\n".join(p.text for p in doc.paragraphs).strip()
-    warnings = ["文本来源：DOCX 段落抽取"] if text else ["DOCX 无可读段落"]
-    return text, warnings
+    plain = "\n".join(parts).strip()
+    text = plain_lines_to_markdown(plain) if plain else ""
+    logger.info("resume PDF text-layer→md chars=%d", len(text))
+    return text, "pdf_text_layer_md"
 
 
 def extract_text(path: Path) -> tuple[str, list[str]]:
-    """Extract plain text. PDF: 文本层优先，过薄再 OCR（扫描件）。DOCX: 段落抽取。"""
-    warnings: list[str] = []
+    """Extract plain text from PDF only. Default OCR; text-layer fallback. No UI source tags."""
     suffix = path.suffix.lower()
-    if suffix == ".pdf":
-        try:
-            layer_text, layer_warn = _pdf_text_layer(path)
-            warnings.extend(layer_warn)
-            if len(layer_text.strip()) >= 40:
-                # 可编辑 PDF：跳过 OCR，结构化预览秒级返回
-                return layer_text, warnings
+    settings = get_settings()
+    min_chars = int(getattr(settings, "resume_ocr_min_chars", 40) or 40)
+    min_chars = max(10, min(min_chars, 200))
 
-            ocr_text, ocr_warn = _pdf_ocr_text(path)
-            warnings.extend(ocr_warn)
-            if len(ocr_text.strip()) >= 40:
-                return ocr_text, warnings
-            if layer_text.strip() or ocr_text.strip():
-                # 两者都薄：取较长结果
-                if len(ocr_text.strip()) >= len(layer_text.strip()):
-                    return ocr_text, warnings
-                return layer_text, warnings
-            raise ValueError("PDF 无法抽取文本（文本层与 OCR 均失败）")
-        except ValueError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            try:
-                layer_text, layer_warn = _pdf_text_layer(path)
-                warnings.append(f"抽取异常，已降级文本层：{exc}")
-                warnings.extend(layer_warn)
-                if layer_text.strip():
-                    return layer_text, warnings
-            except Exception as inner:  # noqa: BLE001
-                raise ValueError(f"PDF 解析失败：{exc}; 兜底亦失败：{inner}") from inner
-            raise ValueError(f"PDF 解析失败：{exc}") from exc
-    if suffix in {".docx", ".doc"}:
+    if suffix != ".pdf":
+        raise ValueError("格式错误：仅支持 PDF 文件")
+
+    try:
+        # PDF 统一默认 OCR；失败/过薄再 PyMuPDF 文本层（不把来源写进 parse_warnings）
+        ocr_text, ocr_tag = _pdf_ocr_text(path)
+        if len(ocr_text.strip()) >= min_chars:
+            logger.info("resume extract source=%s", ocr_tag)
+            return ocr_text, []
+
+        layer_text, layer_tag = _pdf_text_layer(path)
+        if len(layer_text.strip()) >= min_chars:
+            logger.info("resume extract source=%s (ocr thin/failed)", layer_tag)
+            return layer_text, []
+
+        if ocr_text.strip() or layer_text.strip():
+            if len(ocr_text.strip()) >= len(layer_text.strip()):
+                logger.info("resume extract source=%s (thin)", ocr_tag)
+                return ocr_text, []
+            logger.info("resume extract source=%s (thin)", layer_tag)
+            return layer_text, []
+        raise ValueError("PDF 无法抽取文本，请确认文件可读或在 Windows 上安装 winocr（uv sync）")
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001
         try:
-            text, doc_warn = _docx_text(path)
-            warnings.extend(doc_warn)
-            if not text.strip():
-                raise ValueError("DOCX 无文本内容")
-            return text, warnings
-        except ValueError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(f"DOCX 解析失败：{exc}") from exc
-    raise ValueError(f"不支持的文件类型: {suffix}")
+            layer_text, layer_tag = _pdf_text_layer(path)
+            if layer_text.strip():
+                logger.warning("resume extract exception, fallback %s: %s", layer_tag, exc)
+                return layer_text, []
+        except Exception as inner:  # noqa: BLE001
+            raise ValueError(f"PDF 解析失败：{exc}; 兜底亦失败：{inner}") from inner
+        raise ValueError(f"PDF 解析失败：{exc}") from exc
 
 
 def _section_blocks(text: str) -> dict[str, str]:
@@ -167,22 +162,30 @@ def _section_blocks(text: str) -> dict[str, str]:
     current = "summary"
     buckets: dict[str, list[str]] = {k: [] for k in ["summary", *headers]}
     for line in lines:
+        # Markdown section: ## 教育经历
+        bare = re.sub(r"^#{1,3}\s+", "", line).strip()
         hit = None
+        probe = bare if bare != line.strip() else line.strip()
         for key, pat in headers.items():
-            if re.search(pat, line, re.I) and len(line.strip()) < 30:
+            if re.search(pat, probe, re.I) and len(probe) < 30:
                 hit = key
                 break
         if hit:
             current = hit
             continue
-        buckets[current].append(line)
+        if line.strip():
+            buckets[current].append(line)
     return {k: "\n".join(v).strip() for k, v in buckets.items()}
 
 
 def _split_bullets(block: str) -> list[str]:
     bullets: list[str] = []
     for line in block.splitlines():
-        s = line.strip().lstrip("-•*·\t ")
+        raw = line.strip()
+        if raw.startswith("#"):
+            continue
+        s = re.sub(r"^[-*•·]\s+", "", raw).strip()
+        s = s.lstrip("-•*·\t ").strip()
         if len(s) >= 8:
             bullets.append(s)
     return bullets[:20]
@@ -259,6 +262,249 @@ def _extract_contact(text: str) -> tuple[str | None, str | None]:
     return phone, email
 
 
+_NAME_STOP = re.compile(
+    r"简历|resume|curriculum|vitae|个人简历|求职|意向|应聘|电话|手机|邮箱|"
+    r"email|mail|http|www|教育|经历|项目|技能|自我|评价|简介|profile|"
+    r"出生|籍贯|政治|党员|未婚|已婚|现居|户口|工作|实习|荣誉|奖项|校园|社团",
+    re.I,
+)
+# Section-like starts — not a person name even if 2–4 CJK
+_NAME_BLOCK = re.compile(
+    r"^(?:个人简历|简历|求职意向|基本信息|教育经历|工作经历|实习经历|项目经历|"
+    r"专业技能|自我评价|荣誉奖项|校园经历|联系方式)",
+)
+_CJK_NAME = re.compile(r"^[\u4e00-\u9fff·•]{2,4}$")
+_CJK_RUN = re.compile(r"^([\u4e00-\u9fff·•]{2,4})")
+_LATIN_NAME = re.compile(r"^[A-Za-z][A-Za-z\-']+(?:\s+[A-Za-z][A-Za-z\-']+){0,3}$")
+# High-frequency surnames (single char) for glued titles: 张三软件工程师
+_COMMON_SURNAME = set(
+    "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜"
+    "戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳唐费廉薛"
+    "雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹"
+    "姚邵湛汪祁毛禹狄米贝明臧计伏成戴谈宋茅庞熊纪舒屈项祝董梁杜阮蓝闵"
+    "席季麻强贾路娄危江童颜郭梅盛林刁钟徐邱骆高夏蔡田樊胡凌霍虞万支柯"
+    "管卢莫经房裘缪干解应宗丁宣贲邓郁单杭洪包诸左石崔吉钮龚程邢裴陆荣"
+    "翁荀羊於惠甄曲家封芮储靳井段富巫乌焦巴弓牧隗山谷车侯蓬仲伊宫宁仇"
+    "甘厉祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲邰从鄂索咸籍赖卓蔺"
+    "蒙池乔阴翟谭贡劳逄姬申冉宰郦雍桑桂牛寿通边扈燕冀浦尚农温别庄晏柴"
+    "瞿阎充慕连茹习宦艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广"
+    "禄阙东欧殳沃利蔚越夔隆师巩聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠"
+    "须丰巢关蒯相查荆红游竺权逯盖益桓公"
+)
+_COMPOUND_SURNAME = (
+    "欧阳",
+    "太史",
+    "端木",
+    "上官",
+    "司马",
+    "东方",
+    "独孤",
+    "南宫",
+    "万俟",
+    "闻人",
+    "夏侯",
+    "诸葛",
+    "尉迟",
+    "公孙",
+    "慕容",
+    "长孙",
+    "宇文",
+    "司徒",
+    "司空",
+    "申屠",
+)
+
+
+def _normalize_resume_head(text: str) -> str:
+    """Collapse OCR spaces between CJK and trim BOM for head parsing."""
+    t = (text or "").lstrip("\ufeff").strip()
+    # OCR often yields "张 三" / "李  四"
+    t = re.sub(r"(?<=[\u4e00-\u9fff])[ \t　]+(?=[\u4e00-\u9fff])", "", t)
+    return t
+
+
+def _is_blocked_name_token(cand: str) -> bool:
+    if not cand:
+        return True
+    if _NAME_BLOCK.match(cand) or _NAME_STOP.search(cand):
+        return True
+    if cand in {"男", "女", "先生", "女士", "同学", "老师"}:
+        return True
+    return False
+
+
+_NAME_FALSE_SUFFIX = re.compile(
+    r"(?:大学|学院|公司|集团|有限|科技|中心|医院|银行|学校|研究所|实验室|小学|中学)$"
+)
+
+
+def _looks_like_person_name(s: str) -> bool:
+    t = _normalize_resume_head(s)
+    if not t or len(t) > 24:
+        return False
+    if _is_blocked_name_token(t):
+        return False
+    if "男" in t or "女" in t:
+        return False
+    if re.search(r"\d|@|/|\\|：|:|，|,|。|\.|（|）|\(|\)", t):
+        if not re.fullmatch(r"[\u4e00-\u9fff·•]{2,4}", t):
+            return False
+    if _CJK_NAME.match(t):
+        if _NAME_FALSE_SUFFIX.search(t):
+            return False
+        if any(t.startswith(sur) for sur in _COMPOUND_SURNAME):
+            return True
+        return t[0] in _COMMON_SURNAME
+    if _LATIN_NAME.match(t) and 2 <= len(t) <= 40:
+        return True
+    return False
+
+
+def _rest_ok_after_name(rest: str) -> bool:
+    """True if text after a candidate name looks like non-name continuation."""
+    if not rest:
+        return True
+    ch0 = rest[0]
+    if ch0 in " \t|｜/·•—_，,－-":
+        return True
+    if ch0 in "男女" or ch0.isdigit() or ch0 in "岁@":
+        return True
+    if re.match(r"^[A-Za-z]", rest):
+        return True
+    if rest.startswith(
+        (
+            "求职",
+            "应聘",
+            "电话",
+            "手机",
+            "邮箱",
+            "微信",
+            "男",
+            "女",
+            "岁",
+            "软件",
+            "硬件",
+            "后端",
+            "前端",
+            "算法",
+            "开发",
+            "工程",
+            "实习",
+            "本科",
+            "硕士",
+            "博士",
+            "在读",
+            "届",
+        )
+    ):
+        return True
+    # Glued generic CJK title (张三软件工程师) — allow if not a section header
+    if re.match(r"^[\u4e00-\u9fff]", rest) and not _NAME_BLOCK.match(rest):
+        return True
+    return False
+
+
+def _cjk_name_from_prefix(s: str) -> str | None:
+    """Pull leading Chinese name from a line, including glued titles (张三软件工程师)."""
+    s = _normalize_resume_head(s)
+    if not s or _NAME_BLOCK.match(s):
+        return None
+
+    # Minority names with middle dot
+    m_dot = re.match(r"^([\u4e00-\u9fff]{1,3}[·•][\u4e00-\u9fff]{1,3})", s)
+    if m_dot and not _is_blocked_name_token(m_dot.group(1)):
+        cand = m_dot.group(1)
+        if _rest_ok_after_name(s[len(cand) :]):
+            return cand
+
+    # Compound surnames: 欧阳锋
+    for sur in _COMPOUND_SURNAME:
+        if not s.startswith(sur):
+            continue
+        for given_len in (1, 2):
+            n = len(sur) + given_len
+            if len(s) < n:
+                continue
+            cand = s[:n]
+            if _is_blocked_name_token(cand) or "男" in cand or "女" in cand:
+                continue
+            if _rest_ok_after_name(s[n:]):
+                return cand
+
+    # Single-char surname: prefer 2-char name then 3-char (avoid 张三软件 as 4-char)
+    if s[0] not in _COMMON_SURNAME:
+        return None
+    for n in (2, 3):
+        if len(s) < n:
+            continue
+        cand = s[:n]
+        if not re.fullmatch(r"[\u4e00-\u9fff]+", cand):
+            continue
+        if _is_blocked_name_token(cand) or "男" in cand or "女" in cand:
+            continue
+        if _rest_ok_after_name(s[n:]):
+            return cand
+    return None
+
+
+def _extract_name(text: str) -> str | None:
+    """Name from labeled field, head lines, or leading CJK (no dedicated 姓名 field)."""
+    raw = text or ""
+    head = _normalize_resume_head(raw[:1200])
+    if not head:
+        return None
+
+    labeled = re.search(
+        r"(?:姓名|名字|Name)[:：\s]*([^\n\r，,；;|]{2,24})",
+        head,
+        re.I,
+    )
+    if labeled:
+        cand = labeled.group(1).strip()
+        cand = re.split(r"[\s|/｜]", cand, maxsplit=1)[0].strip()
+        cand = _normalize_resume_head(cand)
+        from_prefix = _cjk_name_from_prefix(cand)
+        if from_prefix:
+            return from_prefix
+        if _looks_like_person_name(cand):
+            return cand[:20]
+
+    # Scan early lines (OCR/MD may put noise or # title on line 0)
+    for line in head.splitlines()[:16]:
+        s = re.sub(r"^#{1,3}\s+", "", line).strip()
+        if not s or _NAME_BLOCK.match(s):
+            continue
+        if _looks_like_person_name(s):
+            return s[:20]
+        cjk = _cjk_name_from_prefix(s)
+        if cjk:
+            return cjk
+        m_en = re.match(
+            r"^([A-Za-z][A-Za-z\-']+(?:\s+[A-Za-z][A-Za-z\-']+){0,3})\b",
+            s,
+        )
+        if m_en and not _NAME_STOP.search(m_en.group(1)):
+            return m_en.group(1)[:40]
+
+    # Document-start fallback (single blob, no newlines)
+    return _cjk_name_from_prefix(head)
+
+
+def _resolve_name(text: str, llm_name: str | None = None) -> str | None:
+    """Prefer document-head extraction; fall back to cleaned LLM name."""
+    extracted = _extract_name(text)
+    if extracted:
+        return extracted
+    if not llm_name:
+        return None
+    cleaned = _normalize_resume_head(str(llm_name))
+    if not cleaned:
+        return None
+    if _looks_like_person_name(cleaned):
+        return cleaned[:20]
+    return _cjk_name_from_prefix(cleaned)
+
+
 def rule_parse(text: str, *, user_id: str, version: int, source_file: str) -> ResumeJSON:
     settings = get_settings()
     warnings: list[str] = []
@@ -266,12 +512,7 @@ def rule_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
         warnings.append("未配置 DeepSeek/API Key，使用规则解析降级")
 
     blocks = _section_blocks(text)
-    name = None
-    for line in text.splitlines()[:8]:
-        s = line.strip()
-        if 1 < len(s) <= 20 and not re.search(r"简历|resume|电话|邮箱|email|@|http", s, re.I):
-            name = s
-            break
+    name = _resolve_name(text)
     age, gender = _extract_age_gender(text)
     phone, email = _extract_contact(text)
 
@@ -362,8 +603,9 @@ def _llm_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
     # Keep upload path under proxy timeout: short LLM budget, then rule fallback
     data = safe_chat_json(
         system=(
-            "你是简历解析器。从原文提取结构化字段。"
-            "禁止编造原文没有的公司、项目、数字、奖项、年龄、性别或技能。"
+            "你是简历解析器。输入可能是 Markdown（# 姓名、## 章节、- 条目）。"
+            "按章节标题对齐字段；禁止编造原文没有的公司、项目、数字、奖项、年龄、性别或技能。"
+            "name：优先 # 标题或文首人名（无「姓名」字段也必须取）；勿留空。"
             "年龄用整数岁；性别仅填「男」或「女」，原文未写则 null。"
             "phone 填手机号；email 填邮箱；原文没有则 null。"
             "实习经历放入 internships；正式工作放入 experiences。"
@@ -379,9 +621,9 @@ def _llm_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
             "skills 仅填工程技术栈（语言/框架/中间件/工具，如 Python、PyTorch、Docker）；"
             "不要填数据集名（COCO、ImageNet、nuScenes）或模型/检测器名（DETR、DINO、YOLO、ResNet）。"
         ),
-        user=text[:12000],
-        timeout=25.0,
-        max_tokens=1800,
+        user=text[:8000],
+        timeout=18.0,
+        max_tokens=1400,
     )
     if not isinstance(data, dict):
         return None
@@ -455,10 +697,11 @@ def _llm_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
             rp, re_mail = _extract_contact(text)
             phone = phone or rp
             email = email or re_mail
+        name = _resolve_name(text, str(data.get("name") or "").strip() or None)
         return ResumeJSON(
             user_id=user_id,
             version=version,
-            name=data.get("name"),
+            name=name,
             age=age,
             gender=gender,
             phone=phone,
@@ -480,15 +723,18 @@ def _llm_parse(text: str, *, user_id: str, version: int, source_file: str) -> Re
 def parse_resume_file(
     path: Path, *, user_id: str, version: int
 ) -> ResumeJSON:
-    """Upload parse pipeline: OCR(text) → LLM structure → rule structure."""
+    """Upload parse: PDF OCR→layout MD→LLM structure→rules (text-layer MD fallback)."""
     text, extract_warnings = extract_text(path)
     if not text.strip():
-        raise ValueError("无法抽取文本，请换可复制文本的 PDF/DOCX，或安装 OCR：uv sync --extra ocr")
+        raise ValueError("无法抽取文本，请上传可读 PDF；扫描件需 Windows winocr（uv sync）")
     llm_parsed = _llm_parse(text, user_id=user_id, version=version, source_file=str(path))
     if llm_parsed:
+        # 无「姓名」字段时强制用文首人名回填（不依赖 LLM 是否填 name）
+        llm_parsed.name = _resolve_name(text, llm_parsed.name)
         llm_parsed.parse_warnings = [*extract_warnings, *llm_parsed.parse_warnings]
         return llm_parsed
     parsed = rule_parse(text, user_id=user_id, version=version, source_file=str(path))
+    parsed.name = _resolve_name(text, parsed.name)
     parsed.parse_warnings = [
         *extract_warnings,
         "LLM 结构化未成功，已降级规则解析",

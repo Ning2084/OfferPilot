@@ -62,7 +62,7 @@
 
 - 爬取/存储他人简历；批量代投；简历造假编造
 - 多租户计费  
-- ~~扫描件 OCR~~：**已落地** — PDF 默认 OCR 优先（RapidOCR；Windows 上 onnx 不可用时用系统 Media.Ocr/`winocr`），PyMuPDF 文本层 / DOCX 段落为抽字兜底；结构化仍 LLM→规则
+- ~~扫描件 OCR~~：**已落地（轻量）** — **仅 PDF**；默认 Windows `winocr` + **规则版面→Markdown**（词框 Y 聚类 / `##` 章节 / `-` 条目），失败再文本层启发式 MD；抽字来源不进前端；姓名支持文首；结构化 LLM→规则
 
 ### 2.4 允许的降级
 

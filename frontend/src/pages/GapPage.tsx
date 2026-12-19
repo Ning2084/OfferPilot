@@ -363,14 +363,22 @@ export function GapPage() {
             <div className="row-between">
               <h2>关系图 · {activeJobTitle}</h2>
               <span className="muted">
-                匹配参考分 {graph.match_preview?.score ?? '—'}
-                {graph.degraded ? ' · 降级' : ''} · {graph.nodes.length} 节点 / {graph.edges.length} 边
+                匹配参考分 {graph.match_preview?.score ?? '—'} · {graph.nodes.length} 节点 /{' '}
+                {graph.edges.length} 边
               </span>
             </div>
-            {(graph.warnings || []).filter((w) => !/DeepSeek|deepseek/i.test(w)).length > 0 && (
+            {(graph.warnings || []).filter(
+              (w) =>
+                !/DeepSeek|deepseek|降级|关键词差距|图谱无匹配|已跳过孤立|归并到相关图谱/i.test(w),
+            ).length > 0 && (
               <div className="warn">
                 {(graph.warnings || [])
-                  .filter((w) => !/DeepSeek|deepseek/i.test(w))
+                  .filter(
+                    (w) =>
+                      !/DeepSeek|deepseek|降级|关键词差距|图谱无匹配|已跳过孤立|归并到相关图谱/i.test(
+                        w,
+                      ),
+                  )
                   .map((w) => (
                     <div key={w}>{w}</div>
                   ))}

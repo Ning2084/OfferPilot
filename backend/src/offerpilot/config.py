@@ -54,9 +54,11 @@ class Settings(BaseSettings):
     rerank_base_url: str = ""
     rag_recall_k: int = 20
     rag_rrf_k: int = 60
-    # Resume text extract: OCR primary (RapidOCR); PyMuPDF/docx text is fallback
+    # Resume PDF: winocr → rule layout Markdown; text-layer→heuristic MD fallback
     resume_ocr_enabled: bool = True
-    resume_ocr_dpi_scale: float = 2.0
+    resume_ocr_dpi_scale: float = 1.5
+    resume_ocr_max_pages: int = 6
+    resume_ocr_min_chars: int = 40
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # When false (default): graph failure returns degraded/error, no silent service re-run.
     allow_service_fallback: bool = False
