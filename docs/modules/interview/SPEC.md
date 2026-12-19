@@ -20,7 +20,7 @@
 | 输入 | 已有 `interview_id`（由岗位出题 `start` 创建） |
 | 流程 | answer（可含 followup）→ finish；对话气泡展示 |
 | 输出 | rounds + summary（契约不变） |
-| UI | 会话输入 + 发送；**无 Trace / Context 侧栏** |
+| UI | 会话：**提问→作答→下一题**；**不**在每题后展示评分/分析；复盘仅在结束/提前结束后给出；**无 Trace / Context 侧栏** |
 | 鉴权 | JWT；禁止跨用户 |
 | 降级 | 无 LLM：规则题库 + 规则评分，`degraded=true` |
 

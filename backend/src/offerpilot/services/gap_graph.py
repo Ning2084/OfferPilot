@@ -1,3 +1,5 @@
+"""差距图谱：资深技术链路为中心；默认 LLM（≈30s）；无关简历基础节点不上图。"""
+
 from __future__ import annotations
 
 import re
@@ -22,6 +24,32 @@ _DOMAIN_HINTS: list[tuple[str, list[str]]] = [
 
 _MAX_GAPS = 8
 _MAX_NODES = 18
+_LLM_TIMEOUT = 30.0
+_LLM_MAX_TOKENS = 1600
+
+# Role → default senior chain (seed ids) when LLM unavailable
+_ROLE_SENIOR_DEFAULTS: list[tuple[tuple[str, ...], list[str]]] = [
+    (
+        ("后端", "backend", "python", "fastapi", "服务端"),
+        ["python", "http", "fastapi", "sql", "postgresql", "redis", "docker", "kubernetes", "ci_cd"],
+    ),
+    (
+        ("java", "spring"),
+        ["java", "spring", "sql", "mysql", "redis", "docker", "kubernetes"],
+    ),
+    (
+        ("前端", "frontend", "react"),
+        ["typescript", "react", "http", "git", "ci_cd"],
+    ),
+    (
+        ("视觉", "检测", "cv", "detection", "yolo", "detr"),
+        ["python", "pytorch", "opencv", "computer_vision", "object_detection", "yolo", "cuda", "onnx"],
+    ),
+    (
+        ("agent", "llm", "rag", "大模型"),
+        ["python", "llm", "prompt", "vector_db", "rag", "langchain", "langgraph", "agent", "fastapi"],
+    ),
+]
 
 
 def _norm(s: str) -> str:
@@ -76,7 +104,6 @@ def _extract_resume_skills(resume: dict[str, Any]) -> set[str]:
     return found
 
 
-# Chinese / display aliases → seed skill ids (before DB alias index)
 _CN_ALIASES: dict[str, str] = {
     "向量库": "vector_db",
     "向量数据库": "vector_db",
@@ -100,7 +127,6 @@ _CN_ALIASES: dict[str, str] = {
 
 
 def _extract_target_skills(jd: dict[str, Any]) -> list[str]:
-    """Prefer stack_canon / stack / must tech; keep order, drop soft noise."""
     targets: list[str] = []
     for key in ("stack_canon", "_stack_canon"):
         for x in jd.get(key) or []:
@@ -118,7 +144,6 @@ def _extract_target_skills(jd: dict[str, Any]) -> list[str]:
         for cn, sid in _CN_ALIASES.items():
             if cn in text:
                 targets.append(sid)
-    # plus: short tech only
     for p in (jd.get("plus") or [])[:12]:
         text = str(p).strip()
         if len(text) <= 28 and re.search(r"[A-Za-z\u4e00-\u9fff]", text):
@@ -131,11 +156,7 @@ def _extract_target_skills(jd: dict[str, Any]) -> list[str]:
     seen: set[str] = set()
     for t in targets:
         key = _norm(t)
-        if not key or key in seen:
-            continue
-        if len(key) < 2:
-            continue
-        if len(t) > 48:
+        if not key or key in seen or len(key) < 2 or len(t) > 48:
             continue
         seen.add(key)
         out.append(t)
@@ -143,11 +164,9 @@ def _extract_target_skills(jd: dict[str, Any]) -> list[str]:
 
 
 def _map_to_node(token: str, alias_idx: dict[str, str]) -> str | None:
-    """Strict-first mapping: CN alias → exact → alias → bounded containment (min len 4)."""
     raw = (token or "").strip()
     if not raw:
         return None
-    # Direct Chinese / display alias
     if raw in _CN_ALIASES:
         sid = _CN_ALIASES[raw]
         return alias_idx.get(_norm(sid), sid) if _norm(sid) in alias_idx or sid in alias_idx.values() else sid
@@ -160,7 +179,6 @@ def _map_to_node(token: str, alias_idx: dict[str, str]) -> str | None:
         return None
     if n in alias_idx:
         return alias_idx[n]
-    # Prefer longer alias keys to avoid "go" in "golang" style mistakes handled by seed ids
     candidates: list[tuple[int, str]] = []
     for k, v in alias_idx.items():
         if not k or len(k) < 3:
@@ -168,10 +186,8 @@ def _map_to_node(token: str, alias_idx: dict[str, str]) -> str | None:
         if k == n:
             return v
         if len(k) >= 4 and (k in n or n in k):
-            # reject ultra-short containment like "ai" in "fastapi"
             if min(len(k), len(n)) < 4:
                 continue
-            # ratio guard: avoid "co" matching random
             ratio = min(len(k), len(n)) / max(len(k), len(n))
             if ratio < 0.45 and abs(len(k) - len(n)) > 6:
                 continue
@@ -179,7 +195,6 @@ def _map_to_node(token: str, alias_idx: dict[str, str]) -> str | None:
     if candidates:
         candidates.sort(key=lambda x: -x[0])
         return candidates[0][1]
-    # Mine TECH_PATTERNS from long token
     low = raw.lower()
     for t in TECH_PATTERNS:
         if t in low and _norm(t) in alias_idx:
@@ -202,7 +217,6 @@ def _domain_hub(token: str, alias_idx: dict[str, str]) -> str | None:
 def _prereq_expand(
     db: Session, skill_id: str, have: set[str], depth: int = 4
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Return (ordered chain ending with skill, real graph edges used)."""
     chain: list[str] = []
     used_edges: list[dict[str, Any]] = []
     visited: set[str] = set()
@@ -212,7 +226,6 @@ def _prereq_expand(
         if d <= 0 or sid in visited:
             return
         visited.add(sid)
-        # 仅 requires 作为前置依赖；co_occurs 不进入学习前置链
         rows = (
             db.query(SkillEdge)
             .filter(SkillEdge.dst_id == sid, SkillEdge.rel == "requires")
@@ -236,47 +249,17 @@ def _prereq_expand(
                 if e.src_id not in chain:
                     chain.append(e.src_id)
             elif e.src_id not in chain:
-                # keep have nodes that directly support this skill
                 chain.append(e.src_id)
         if sid not in chain:
             chain.append(sid)
 
     dfs(skill_id, depth)
-    # stable: prerequisites then target (target last)
     if skill_id in chain:
         chain = [c for c in chain if c != skill_id] + [skill_id]
     return chain, used_edges
 
 
-def _link_to_have(
-    edges: list[dict[str, Any]],
-    have_ids: set[str],
-    target: str,
-    db: Session,
-) -> None:
-    """仅连接种子图中真实存在的边，禁止捏造高置信 supports。"""
-    if any(e["dst"] == target for e in edges):
-        return
-    for hid in have_ids:
-        row = (
-            db.query(SkillEdge)
-            .filter(SkillEdge.src_id == hid, SkillEdge.dst_id == target)
-            .first()
-        )
-        if row:
-            edges.append(
-                {
-                    "src": hid,
-                    "dst": target,
-                    "rel": row.rel,
-                    "weight": float(row.weight or 0.6),
-                }
-            )
-            return
-
-
 def _match_gap_boost(match_gaps: list[dict[str, Any]] | None) -> dict[str, float]:
-    """从匹配 gaps 给技能 token 加分，强化 must/stack 优先级。"""
     boost: dict[str, float] = {}
     for g in match_gaps or []:
         if not isinstance(g, dict):
@@ -325,18 +308,45 @@ def _rag_path_hints(
         return []
 
 
-def _rule_learning_path(
-    gaps: list[dict[str, Any]],
-    *,
-    role: str,
-) -> list[dict[str, Any]]:
+def _seed_catalog(db: Session) -> list[dict[str, str]]:
+    rows = db.query(SkillNode).all()
+    return [
+        {"id": r.id, "name": r.name or r.id, "category": str(r.category or "")}
+        for r in rows
+    ]
+
+
+def _resume_brief(resume: dict[str, Any]) -> dict[str, Any]:
+    bullets: list[str] = []
+    for e in (resume.get("experiences") or [])[:4]:
+        for b in (e.get("bullets") or [])[:3]:
+            bullets.append(str(b)[:120])
+    for p in (resume.get("projects") or [])[:3]:
+        for b in (p.get("bullets") or [])[:2]:
+            bullets.append(str(b)[:120])
+    return {
+        "skills": list(resume.get("skills") or [])[:24],
+        "bullets": bullets[:12],
+    }
+
+
+def _role_default_chain(role: str, known: set[str]) -> list[str]:
+    low = (role or "").lower()
+    for keys, chain in _ROLE_SENIOR_DEFAULTS:
+        if any(k.lower() in low or k in (role or "") for k in keys):
+            return [s for s in chain if s in known]
+    return [s for s in _ROLE_SENIOR_DEFAULTS[0][1] if s in known]
+
+
+def _rule_learning_path(gaps: list[dict[str, Any]], *, role: str) -> list[dict[str, Any]]:
     path: list[dict[str, Any]] = []
     step = 1
     seen: set[str] = set()
     for g in gaps:
         chain = [c for c in (g.get("prereq_chain") or []) if c]
-        # 先前置后目标
-        ordered = [c for c in chain if c != g.get("skill")] + ([g.get("skill")] if g.get("skill") else [])
+        ordered = [c for c in chain if c != g.get("skill")] + (
+            [g.get("skill")] if g.get("skill") else []
+        )
         for sid in ordered:
             if not sid or sid in seen:
                 continue
@@ -358,64 +368,238 @@ def _rule_learning_path(
     return path
 
 
-def _enhance_with_llm(
-    out: dict[str, Any],
+def _dedupe_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    uniq: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for e in edges:
+        src, dst = str(e.get("src") or ""), str(e.get("dst") or "")
+        rel = str(e.get("rel") or "requires")
+        if not src or not dst or src == dst:
+            continue
+        key = (src, dst, rel)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(
+            {
+                "src": src,
+                "dst": dst,
+                "rel": rel,
+                "weight": float(e.get("weight") or 0.7),
+            }
+        )
+    return uniq
+
+
+def _prune_senior_centric(
     *,
+    senior_ids: set[str],
+    senior_order: list[str],
+    have_ids: set[str],
+    nodes_map: dict[str, dict[str, Any]],
+    edges: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep all senior nodes; keep have only if edged to senior subgraph; drop isolates."""
+    edges = _dedupe_edges(edges)
+    # Ensure consecutive seniors stay linked so seniors are rarely orphaned
+    senior_list = [s for s in senior_order if s in senior_ids and s in nodes_map]
+    if not senior_list:
+        senior_list = [s for s in senior_ids if s in nodes_map]
+    for i in range(1, len(senior_list)):
+        a, b = senior_list[i - 1], senior_list[i]
+        if not any(
+            (e["src"] == a and e["dst"] == b) or (e["src"] == b and e["dst"] == a) for e in edges
+        ):
+            edges.append({"src": a, "dst": b, "rel": "then_learn", "weight": 0.45})
+
+    # Have kept only when connected to a senior endpoint
+    keep_have: set[str] = set()
+    for e in edges:
+        src, dst = e["src"], e["dst"]
+        if src in have_ids and (dst in senior_ids or dst in have_ids):
+            if dst in senior_ids or src in senior_ids:
+                keep_have.add(src)
+        if dst in have_ids and src in senior_ids:
+            keep_have.add(dst)
+        if src in have_ids and dst in senior_ids:
+            keep_have.add(src)
+
+    keep = set(senior_ids) | keep_have
+    edges = [e for e in edges if e["src"] in keep and e["dst"] in keep]
+
+    # Degree filter: drop non-senior with degree 0; seniors always kept
+    degree: dict[str, int] = {k: 0 for k in keep}
+    for e in edges:
+        degree[e["src"]] = degree.get(e["src"], 0) + 1
+        degree[e["dst"]] = degree.get(e["dst"], 0) + 1
+    keep = {nid for nid in keep if nid in senior_ids or degree.get(nid, 0) > 0}
+    edges = [e for e in edges if e["src"] in keep and e["dst"] in keep]
+
+    nodes = [nodes_map[nid] for nid in keep if nid in nodes_map]
+    if len(nodes) > _MAX_NODES:
+        nodes.sort(
+            key=lambda n: (
+                0 if n["id"] in senior_ids else 1,
+                {"missing": 0, "prereq": 1, "have": 2}.get(n["status"], 3),
+                n["name"],
+            )
+        )
+        nodes = nodes[:_MAX_NODES]
+        keep = {n["id"] for n in nodes}
+        # re-add then_learn among remaining seniors
+        seniors = [n["id"] for n in nodes if n["id"] in senior_ids]
+        edges = [e for e in edges if e["src"] in keep and e["dst"] in keep]
+        for i in range(1, len(seniors)):
+            a, b = seniors[i - 1], seniors[i]
+            if not any(e["src"] == a and e["dst"] == b for e in edges):
+                edges.append({"src": a, "dst": b, "rel": "then_learn", "weight": 0.45})
+    return nodes, _dedupe_edges(edges)
+
+
+def _node_meta(db: Session, sid: str) -> tuple[str, str | None]:
+    node = db.get(SkillNode, sid)
+    if node:
+        return node.name or sid, node.category
+    return sid, None
+
+
+def _llm_senior_graph(
+    *,
+    db: Session,
     resume: dict[str, Any],
     jd: dict[str, Any],
     role: str,
+    have_ids: set[str],
+    catalog: list[dict[str, str]],
     rag_hints: list[str],
-) -> dict[str, Any]:
+    match_gaps: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Single senior-perspective call (~30s). Returns assembled pieces or None."""
     from offerpilot.services.llm import llm_ready, safe_chat_json
     from offerpilot.services.plain_text import to_chat_plain
 
-    gaps = out.get("gaps") or []
-    if not llm_ready() or not gaps:
-        out["learning_path"] = _rule_learning_path(gaps, role=role)
-        return out
+    if not llm_ready():
+        return None
 
-    allowed = {str(n.get("id")) for n in (out.get("nodes") or [])}
+    allowed = {c["id"] for c in catalog}
+    have_list = sorted(have_ids & allowed)
     data = safe_chat_json(
         system=(
-            "你是资深技术导师。基于差距图谱候选，输出可执行技术路线。"
-            "要求：1) learning_path 只使用给定 skill_id 白名单；"
-            "2) 顺序体现依赖（先基础后专项），服务目标岗位而非空泛建议；"
-            "3) why/project_hint 要具体，可引用检索证据，禁止编造简历没有的经历；"
-            "4) 同步润色各缺口 fix_targets。"
+            "你是目标岗位的资深工程师兼技术导师。"
+            "任务：画出该岗位核心技术链路，并对照候选人简历给出可执行补齐建议。"
+            "硬约束："
+            "1) senior_chain / edges / bridges / learning_path 的 skill_id 只能来自白名单；"
+            "2) senior_chain 是岗位核心能力有序列表（6~10 个），即使简历没有也要保留；"
+            "3) bridges 只能从简历已有技能(have_ids)连到资深节点，禁止伪造已有能力；"
+            "4) edges 描述资深节点之间的 requires 或 then_learn；"
+            "5) why/project_hint/fix_targets 必须具体，禁止空泛「多做项目」，禁止编造简历没有的经历；"
+            "6) 不要输出关键词降级链。"
             "输出 JSON："
-            '{"learning_path":[{"step":1,"skill_id":str,"title":str,"why":str,'
-            '"project_hint":str,"depends_on":[str]}],'
-            '"gaps":[{"skill":str,"fix_targets":[str]}]}'
+            '{"senior_chain":[str],'
+            '"edges":[{"src":str,"dst":str,"rel":"requires|then_learn","weight":0.0~1.0}],'
+            '"bridges":[{"src":str,"dst":str,"rel":"supports","weight":0.0~1.0}],'
+            '"gaps":[{"skill":str,"fix_targets":[str],"why":str}],'
+            '"learning_path":[{"step":1,"skill_id":str,"title":str,"why":str,'
+            '"project_hint":str,"depends_on":[str]}]}'
         ),
         user=str(
             {
                 "role": role,
-                "allowed_skill_ids": sorted(allowed),
-                "gaps": [
-                    {
-                        "skill": g.get("skill"),
-                        "skill_name": g.get("skill_name"),
-                        "prereq_chain": g.get("prereq_chain"),
-                        "priority": g.get("priority"),
-                        "fix_targets": g.get("fix_targets"),
-                    }
-                    for g in gaps[:10]
-                ],
+                "whitelist": catalog[:80],
+                "have_ids": have_list,
+                "resume": _resume_brief(resume),
                 "jd": {
-                    "must": (jd.get("must") or [])[:10],
-                    "stack": (jd.get("stack") or [])[:10],
+                    "title": jd.get("title") or jd.get("role") or role,
+                    "must": (jd.get("must") or [])[:12],
+                    "stack": (jd.get("stack") or [])[:12],
                 },
-                "resume_skills": (resume.get("skills") or [])[:16],
-                "rag_hints": rag_hints,
+                "match_gaps": (match_gaps or [])[:10],
+                "rag_hints": rag_hints[:4],
             }
-        )[:10000],
+        )[:11000],
+        timeout=_LLM_TIMEOUT,
+        max_tokens=_LLM_MAX_TOKENS,
     )
     if not isinstance(data, dict):
-        out["learning_path"] = _rule_learning_path(gaps, role=role)
-        return out
+        return None
 
-    path_in = data.get("learning_path")
+    senior_chain: list[str] = []
+    for sid in data.get("senior_chain") or []:
+        s = str(sid)
+        if s in allowed and s not in senior_chain:
+            senior_chain.append(s)
+    if len(senior_chain) < 3:
+        return None
+
+    edges: list[dict[str, Any]] = []
+    for raw in data.get("edges") or []:
+        if not isinstance(raw, dict):
+            continue
+        src, dst = str(raw.get("src") or ""), str(raw.get("dst") or "")
+        if src not in allowed or dst not in allowed:
+            continue
+        rel = str(raw.get("rel") or "requires")
+        if rel not in {"requires", "then_learn", "supports", "co_occurs"}:
+            rel = "then_learn"
+        edges.append({"src": src, "dst": dst, "rel": rel, "weight": float(raw.get("weight") or 0.7)})
+
+    for raw in data.get("bridges") or []:
+        if not isinstance(raw, dict):
+            continue
+        src, dst = str(raw.get("src") or ""), str(raw.get("dst") or "")
+        if src not in have_ids or dst not in allowed:
+            continue
+        edges.append(
+            {
+                "src": src,
+                "dst": dst,
+                "rel": str(raw.get("rel") or "supports"),
+                "weight": float(raw.get("weight") or 0.55),
+            }
+        )
+
+    # Prefer real seed requires when both ends are seniors
+    for sid in senior_chain:
+        _chain, seed_edges = _prereq_expand(db, sid, have_ids, depth=2)
+        for se in seed_edges:
+            if se["src"] in allowed and se["dst"] in allowed:
+                edges.append(se)
+
+    gaps_out: list[dict[str, Any]] = []
+    llm_gaps = data.get("gaps") if isinstance(data.get("gaps"), list) else []
+    by_fix = {
+        str(g.get("skill")): g
+        for g in llm_gaps
+        if isinstance(g, dict) and g.get("skill")
+    }
+    priority = 1
+    for sid in senior_chain:
+        if sid in have_ids:
+            continue
+        name, _cat = _node_meta(db, sid)
+        ginfo = by_fix.get(sid) or {}
+        ft = ginfo.get("fix_targets") if isinstance(ginfo.get("fix_targets"), list) else None
+        why = to_chat_plain(str(ginfo.get("why") or f"「{role}」核心能力缺口"))[:160]
+        gaps_out.append(
+            {
+                "skill": sid,
+                "skill_name": name,
+                "blocks_roles": [role],
+                "prereq_chain": [sid],
+                "fix_targets": (
+                    [to_chat_plain(str(x))[:160] for x in (ft or [])[:4] if x]
+                    or [f"对照「{role}」补齐 {name} 的可验证项目证据（指标/链路/职责，勿编造）"]
+                ),
+                "priority": priority,
+                "priority_reason": why,
+            }
+        )
+        priority += 1
+        if priority > _MAX_GAPS:
+            break
+
     path: list[dict[str, Any]] = []
+    path_in = data.get("learning_path")
     if isinstance(path_in, list):
         step = 1
         seen: set[str] = set()
@@ -425,8 +609,10 @@ def _enhance_with_llm(
             sid = str(item.get("skill_id") or "")
             if sid not in allowed or sid in seen:
                 continue
+            if sid in have_ids and sid not in senior_chain:
+                continue
             seen.add(sid)
-            deps = [d for d in (item.get("depends_on") or []) if str(d) in allowed]
+            deps = [str(d) for d in (item.get("depends_on") or []) if str(d) in allowed][:4]
             path.append(
                 {
                     "step": step,
@@ -434,27 +620,134 @@ def _enhance_with_llm(
                     "title": to_chat_plain(str(item.get("title") or sid))[:80],
                     "why": to_chat_plain(str(item.get("why") or ""))[:160],
                     "project_hint": to_chat_plain(str(item.get("project_hint") or ""))[:160],
-                    "depends_on": [str(d) for d in deps][:4],
+                    "depends_on": deps,
                 }
             )
             step += 1
-    out["learning_path"] = path or _rule_learning_path(gaps, role=role)
 
-    polished = data.get("gaps")
-    if isinstance(polished, list):
-        by_skill = {
-            str(g.get("skill")): g.get("fix_targets")
-            for g in polished
-            if isinstance(g, dict) and g.get("skill")
-        }
-        for g in out["gaps"]:
-            ft = by_skill.get(str(g.get("skill")))
-            if isinstance(ft, list) and ft:
-                g["fix_targets"] = [to_chat_plain(str(x)) for x in ft[:4] if x]
-        out["provider"] = "rules+rag+llm" if rag_hints else "rules+llm"
-    elif rag_hints:
-        out["provider"] = "rules+rag"
-    return out
+    return {
+        "senior_chain": senior_chain,
+        "edges": edges,
+        "gaps": gaps_out,
+        "learning_path": path or _rule_learning_path(gaps_out, role=role),
+        "provider": "llm+rag" if rag_hints else "llm",
+    }
+
+
+def _rule_senior_fallback(
+    *,
+    db: Session,
+    role: str,
+    have_ids: set[str],
+    alias_idx: dict[str, str],
+    known_ids: set[str],
+    jd: dict[str, Any],
+    match_gaps: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Silent rule path: JD/match → seed seniors; no keyword degrade chain."""
+    targets: list[str] = []
+    for t in _extract_target_skills(jd):
+        mid = _map_to_node(t, alias_idx) or _domain_hub(t, alias_idx)
+        if mid and mid in known_ids and mid not in targets:
+            targets.append(mid)
+    boost = _match_gap_boost(match_gaps)
+    for g in match_gaps or []:
+        if not isinstance(g, dict):
+            continue
+        item = str(g.get("item") or "")
+        mid = _map_to_node(item, alias_idx) or _domain_hub(item, alias_idx)
+        if mid and mid in known_ids and mid not in targets:
+            targets.append(mid)
+
+    missing = [t for t in targets if t not in have_ids]
+    if not missing:
+        # Role default seniors still shown even if resume looks complete
+        defaults = _role_default_chain(role, known_ids)
+        missing = [s for s in defaults if s not in have_ids][:6]
+        senior_chain = [s for s in defaults if s in have_ids][:3] + missing
+    else:
+        scored: list[tuple[float, str]] = []
+        for mid in missing:
+            name_keys = [_norm(mid)]
+            node = db.get(SkillNode, mid)
+            if node:
+                name_keys.append(_norm(node.name or ""))
+            b = max((boost.get(k, 0.0) for k in name_keys if k), default=0.0)
+            scored.append((b, mid))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        missing = [m for _, m in scored[:_MAX_GAPS]]
+        # Include a few have anchors that seed-link into missing
+        senior_chain = list(missing)
+
+    edges: list[dict[str, Any]] = []
+    gaps: list[dict[str, Any]] = []
+    for i, mid in enumerate(missing, 1):
+        chain, chain_edges = _prereq_expand(db, mid, have_ids)
+        if len(chain) > 6:
+            chain = chain[-6:]
+        for ce in chain_edges:
+            edges.append(ce)
+        # bridge: any seed edge between have and target (either direction → supports)
+        bridged = False
+        for hid in have_ids:
+            row = (
+                db.query(SkillEdge)
+                .filter(
+                    ((SkillEdge.src_id == hid) & (SkillEdge.dst_id == mid))
+                    | ((SkillEdge.src_id == mid) & (SkillEdge.dst_id == hid))
+                )
+                .first()
+            )
+            if row:
+                edges.append(
+                    {
+                        "src": hid,
+                        "dst": mid,
+                        "rel": "supports",
+                        "weight": float(row.weight or 0.55),
+                    }
+                )
+                bridged = True
+                break
+        if not bridged:
+            # weak anchor: first overlapping have in prereq chain
+            for cid in chain:
+                if cid in have_ids:
+                    edges.append(
+                        {"src": cid, "dst": mid, "rel": "supports", "weight": 0.4}
+                    )
+                    break
+        name, _ = _node_meta(db, mid)
+        gaps.append(
+            {
+                "skill": mid,
+                "skill_name": name,
+                "blocks_roles": [role],
+                "prereq_chain": chain,
+                "fix_targets": [
+                    f"对照「{role}」补齐 {name} 的可验证项目证据（指标/链路/职责，勿编造）"
+                ],
+                "priority": i,
+                "priority_reason": "规则种子链路",
+            }
+        )
+        for cid in chain:
+            if cid not in senior_chain and cid not in have_ids:
+                senior_chain.append(cid)
+
+    # Unique senior order
+    ordered: list[str] = []
+    for s in senior_chain:
+        if s not in ordered:
+            ordered.append(s)
+
+    return {
+        "senior_chain": ordered[:_MAX_NODES],
+        "edges": edges,
+        "gaps": gaps[:_MAX_GAPS],
+        "learning_path": _rule_learning_path(gaps, role=role),
+        "provider": "rules",
+    }
 
 
 def build_gap_graph(
@@ -467,267 +760,140 @@ def build_gap_graph(
     match_gaps: list[dict[str, Any]] | None = None,
     match_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """资深链路中心构图：默认 LLM≈30s；无关 have 不上图；无用户可见降级文案。"""
     alias_idx = _alias_index(db)
     known_ids = set(alias_idx.values())
+    catalog = _seed_catalog(db)
 
     have_raw = _extract_resume_skills(resume)
     have_ids: set[str] = set()
     for h in have_raw:
         mid = _map_to_node(h, alias_idx)
-        if mid:
+        if mid and mid in known_ids:
             have_ids.add(mid)
 
-    targets = _extract_target_skills(jd)
-    target_ids: list[str] = []
-    unmapped: list[str] = []
-    for t in targets:
-        mid = _map_to_node(t, alias_idx)
-        if mid and (mid in known_ids or db.get(SkillNode, mid)):
-            if mid not in target_ids:
-                target_ids.append(mid)
-        else:
-            hub = _domain_hub(t, alias_idx)
-            if hub and (hub in known_ids or db.get(SkillNode, hub)):
-                if hub not in target_ids:
-                    target_ids.append(hub)
-            else:
-                unmapped.append(t)
+    role = role_hint or str(jd.get("title") or jd.get("role") or "目标岗位")
 
-    # Pre-resolve remaining unmapped via domain hubs BEFORE deciding degrade
-    still_unmapped: list[str] = []
-    hub_notes: list[str] = []
-    for item in unmapped:
-        hub = _domain_hub(item, alias_idx)
-        if hub and (hub in known_ids or db.get(SkillNode, hub)):
-            if hub not in target_ids:
-                target_ids.append(hub)
-            hub_notes.append(f"{item}→{hub}")
-        else:
-            still_unmapped.append(item)
-    unmapped = still_unmapped
-
-    missing = [t for t in target_ids if t not in have_ids]
-    warnings: list[str] = []
-    degraded = False
-    if hub_notes:
-        warnings.append(f"未入表技能已归并到相关图谱节点（{len(hub_notes)}）")
-
-    nodes_map: dict[str, dict[str, Any]] = {}
-    edges: list[dict[str, Any]] = []
-    gaps: list[dict[str, Any]] = []
-
-    def add_node(sid: str, status: str) -> None:
-        node = db.get(SkillNode, sid)
-        name = node.name if node else sid
-        category = node.category if node else None
-        prev = nodes_map.get(sid)
-        if not prev:
-            nodes_map[sid] = {"id": sid, "name": name, "category": category, "status": status}
-            return
-        rank = {"missing": 3, "prereq": 2, "have": 1}
-        if rank.get(status, 0) >= rank.get(str(prev.get("status")), 0):
-            nodes_map[sid]["status"] = status
-
-    for hid in have_ids:
-        add_node(hid, "have")
-
-    role = role_hint or "目标岗位"
-
-    # 优先复用岗位匹配快照，避免再跑 match（RAG+LLM）
     preview = match_preview if isinstance(match_preview, dict) and match_preview else None
     effective_gaps = match_gaps
     if effective_gaps is None and preview:
         raw_gaps = preview.get("gaps")
         effective_gaps = raw_gaps if isinstance(raw_gaps, list) else []
     if preview is None and effective_gaps is None:
-        # 无快照才补算：规则分即可，跳过 polish/retrieve
         preview = match_resume_jd(resume, jd, polish=False, retrieve=False)
         effective_gaps = preview.get("gaps") if isinstance(preview, dict) else []
     elif preview is None:
         preview = {"score": None, "gaps": effective_gaps or [], "breakdown": {}}
-    gap_boost = _match_gap_boost(effective_gaps)
 
-    if not missing and not unmapped:
-        return {
-            "nodes": list(nodes_map.values())[:_MAX_NODES],
-            "edges": [],
-            "gaps": [],
-            "learning_path": [],
-            "warnings": warnings or ["未发现明显技能缺口，或 JD 未抽取到可比对技能"],
-            "degraded": False,
-            "match_preview": preview,
-            "provider": "rules",
-        }
-
-    # Prefer real seed-graph gaps whenever any mapped missing exists
-    if missing:
-        scored: list[tuple[float, str]] = []
-        for mid in missing:
-            node = db.get(SkillNode, mid)
-            req_n = (
-                db.query(SkillEdge)
-                .filter(SkillEdge.dst_id == mid, SkillEdge.rel == "requires")
-                .count()
-            )
-            name_keys = [_norm(mid)]
-            if node:
-                name_keys.append(_norm(node.name or ""))
-                for a in node.aliases or []:
-                    name_keys.append(_norm(str(a)))
-            boost = max((gap_boost.get(k, 0.0) for k in name_keys if k), default=0.0)
-            # must/stack 命中优先，其次依赖深度
-            scored.append((boost + float(req_n) * 0.5, mid))
-        scored.sort(key=lambda x: (-x[0], x[1]))
-
-        priority = 1
-        for score, mid in scored[:_MAX_GAPS]:
-            chain, chain_edges = _prereq_expand(db, mid, have_ids)
-            if len(chain) > 6:
-                chain = chain[-6:]
-            for cid in chain:
-                st = "missing" if cid == mid else ("have" if cid in have_ids else "prereq")
-                add_node(cid, st)
-            for ce in chain_edges:
-                if ce["src"] in chain or ce["dst"] in chain:
-                    edges.append(ce)
-                    if ce["src"] in have_ids or ce["src"] in nodes_map:
-                        add_node(ce["src"], "have" if ce["src"] in have_ids else "prereq")
-                    if ce["dst"] in have_ids or ce["dst"] in nodes_map:
-                        add_node(
-                            ce["dst"],
-                            "have"
-                            if ce["dst"] in have_ids
-                            else ("missing" if ce["dst"] == mid else "prereq"),
-                        )
-            _link_to_have(edges, have_ids, mid, db)
-            node = db.get(SkillNode, mid)
-            skill_label = node.name if node else mid
-            why_src = "匹配缺口优先" if score >= 6 else "岗位技能差集"
-            gaps.append(
-                {
-                    "skill": mid,
-                    "skill_name": skill_label,
-                    "blocks_roles": [role],
-                    "prereq_chain": chain,
-                    "fix_targets": [
-                        f"对照「{role}」补齐 {skill_label} 的可验证项目证据（指标/链路/职责，勿编造）"
-                    ],
-                    "priority": priority,
-                    "priority_reason": why_src,
-                }
-            )
-            priority += 1
-        # Leftover unmapped: warn only (do NOT flip whole graph to keyword degrade)
-        if unmapped:
-            warnings.append(
-                f"以下技能暂无图谱节点且无法归并（已跳过孤立点）：{', '.join(unmapped[:6])}"
-            )
-            unmapped = []
-    else:
-        # Zero seed hits — last resort keyword chain
-        degraded = True
-        warnings.append("图谱无匹配节点，已降级为关键词差距链（已生成关联边，建议扩充技能种子）")
-        kw_ids: list[str] = []
-        for i, item in enumerate(unmapped[:_MAX_GAPS], 1):
-            nid = f"kw:{_norm(item)[:40] or i}"
-            kw_ids.append(nid)
-            nodes_map[nid] = {"id": nid, "name": item, "category": "关键词", "status": "missing"}
-            gaps.append(
-                {
-                    "skill": nid,
-                    "skill_name": item,
-                    "blocks_roles": [role],
-                    "prereq_chain": [nid],
-                    "fix_targets": [f"对照 JD 要求核对是否覆盖：{item}"],
-                    "priority": i,
-                }
-            )
-        for i in range(1, len(kw_ids)):
-            edges.append({"src": kw_ids[i - 1], "dst": kw_ids[i], "rel": "then_learn", "weight": 0.4})
-        if have_ids and kw_ids:
-            edges.append(
-                {
-                    "src": next(iter(have_ids)),
-                    "dst": kw_ids[0],
-                    "rel": "supports",
-                    "weight": 0.3,
-                }
-            )
-        unmapped = []
-
-    # Cap nodes: keep have (limited) + all gap-related
-    gap_ids = {g["skill"] for g in gaps}
-    chain_ids: set[str] = set()
-    for g in gaps:
-        chain_ids.update(g.get("prereq_chain") or [])
-    keep = set(gap_ids) | set(chain_ids)
-    have_keep = [h for h in have_ids if h in keep] or list(have_ids)[:4]
-    keep |= set(have_keep)
-    # also keep edge endpoints that touch keep
-    for e in edges:
-        if e["src"] in keep or e["dst"] in keep:
-            keep.add(e["src"])
-            keep.add(e["dst"])
-
-    nodes = [n for n in nodes_map.values() if n["id"] in keep]
-    if len(nodes) > _MAX_NODES:
-        # prioritize missing/prereq
-        nodes.sort(key=lambda n: ({"missing": 0, "prereq": 1, "have": 2}.get(n["status"], 3), n["name"]))
-        nodes = nodes[:_MAX_NODES]
-        keep = {n["id"] for n in nodes}
-
-    uniq_edges: list[dict[str, Any]] = []
-    seen_e: set[tuple[str, str, str]] = set()
-    for e in edges:
-        if e["src"] not in keep or e["dst"] not in keep:
-            continue
-        if e["src"] == e["dst"]:
-            continue
-        key = (e["src"], e["dst"], e["rel"])
-        if key in seen_e:
-            continue
-        seen_e.add(key)
-        uniq_edges.append(e)
-
-    # Ensure every missing node has ≥1 edge when possible
-    for n in nodes:
-        if n["status"] != "missing":
-            continue
-        if any(e["dst"] == n["id"] or e["src"] == n["id"] for e in uniq_edges):
-            continue
-        _link_to_have(uniq_edges, {x for x in have_keep if x in keep}, n["id"], db)
-
-    gaps = sorted(gaps, key=lambda g: int(g.get("priority") or 99))[:_MAX_GAPS]
-    # re-number priority
-    for i, g in enumerate(gaps, 1):
-        g["priority"] = i
-
-    out: dict[str, Any] = {
-        "nodes": nodes,
-        "edges": uniq_edges,
-        "gaps": gaps,
-        "learning_path": [],
-        "warnings": warnings,
-        "degraded": degraded,
-        "match_preview": preview,
-        "provider": "rules",
-    }
-
-    missing_names = [str(g.get("skill_name") or g.get("skill") or "") for g in gaps]
+    # Light RAG for LLM context (non-blocking best-effort)
+    hint_names = [
+        str(g.get("item") or "")
+        for g in (effective_gaps or [])[:6]
+        if isinstance(g, dict)
+    ] or list(_extract_target_skills(jd))[:6]
     rag_hints = _rag_path_hints(
-        user_id=user_id,
-        role=role,
-        missing_names=missing_names,
-        jd=jd,
+        user_id=user_id, role=role, missing_names=hint_names, jd=jd
     )
-    if rag_hints:
-        out["rag_hint_count"] = len(rag_hints)
-        out["provider"] = "rules+rag"
 
-    return _enhance_with_llm(
-        out,
+    llm_pack = _llm_senior_graph(
+        db=db,
         resume=resume,
         jd=jd,
         role=role,
+        have_ids=have_ids,
+        catalog=catalog,
         rag_hints=rag_hints,
+        match_gaps=effective_gaps if isinstance(effective_gaps, list) else None,
     )
+    if llm_pack is None:
+        llm_pack = _rule_senior_fallback(
+            db=db,
+            role=role,
+            have_ids=have_ids,
+            alias_idx=alias_idx,
+            known_ids=known_ids,
+            jd=jd,
+            match_gaps=effective_gaps if isinstance(effective_gaps, list) else None,
+        )
+        if rag_hints and llm_pack.get("provider") == "rules":
+            llm_pack["provider"] = "rules+rag"
+
+    senior_chain: list[str] = list(llm_pack.get("senior_chain") or [])
+    senior_ids = set(senior_chain)
+    edges: list[dict[str, Any]] = list(llm_pack.get("edges") or [])
+    gaps: list[dict[str, Any]] = list(llm_pack.get("gaps") or [])
+
+    nodes_map: dict[str, dict[str, Any]] = {}
+
+    def add_node(sid: str, status: str) -> None:
+        name, category = _node_meta(db, sid)
+        prev = nodes_map.get(sid)
+        if not prev:
+            nodes_map[sid] = {
+                "id": sid,
+                "name": name,
+                "category": category,
+                "status": status,
+            }
+            return
+        rank = {"missing": 3, "prereq": 2, "have": 1}
+        if rank.get(status, 0) >= rank.get(str(prev.get("status")), 0):
+            nodes_map[sid]["status"] = status
+
+    for sid in senior_chain:
+        st = "have" if sid in have_ids else "missing"
+        add_node(sid, st)
+    # Prereq seniors that appear only on edges
+    for e in edges:
+        for endpoint in (e.get("src"), e.get("dst")):
+            ep = str(endpoint or "")
+            if not ep or ep in nodes_map:
+                continue
+            if ep in known_ids:
+                if ep in have_ids:
+                    add_node(ep, "have")
+                elif ep in senior_ids:
+                    add_node(ep, "missing")
+                else:
+                    # treat as prereq only if linked toward a senior
+                    add_node(ep, "prereq")
+                    senior_ids.add(ep)
+
+    # Explicit have anchors referenced by bridges/edges
+    for e in edges:
+        src = str(e.get("src") or "")
+        if src in have_ids:
+            add_node(src, "have")
+
+    nodes, edges = _prune_senior_centric(
+        senior_ids=senior_ids,
+        senior_order=senior_chain,
+        have_ids=have_ids,
+        nodes_map=nodes_map,
+        edges=edges,
+    )
+    keep = {n["id"] for n in nodes}
+    gaps = [g for g in gaps if str(g.get("skill")) in keep]
+    for i, g in enumerate(gaps, 1):
+        g["priority"] = i
+        # trim prereq_chain to visible nodes
+        g["prereq_chain"] = [c for c in (g.get("prereq_chain") or []) if c in keep] or [
+            g["skill"]
+        ]
+
+    learning_path = list(llm_pack.get("learning_path") or [])
+    learning_path = [s for s in learning_path if str(s.get("skill_id")) in keep]
+    if not learning_path:
+        learning_path = _rule_learning_path(gaps, role=role)
+
+    provider = str(llm_pack.get("provider") or "rules")
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "gaps": gaps,
+        "learning_path": learning_path,
+        "warnings": [],  # internal degrade/keyword messages never exposed
+        "degraded": False,
+        "match_preview": preview,
+        "provider": provider,
+    }

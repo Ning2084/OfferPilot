@@ -516,23 +516,14 @@ export function JdPage() {
               <section className="panel">
                 <div className="row-between">
                   <h2>匹配结果</h2>
-                  <div className="match-result-actions">
-                    <button
-                      type="button"
-                      className="resume-nav-btn solid"
-                      onClick={() => goJobQuestions(displayResult)}
-                    >
-                      岗位出题
-                    </button>
-                    <button
-                      type="button"
-                      className="resume-nav-btn solid"
-                      disabled={pending || !gateOk}
-                      onClick={onRematch}
-                    >
-                      {pending ? '匹配中…' : '重新匹配'}
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="resume-nav-btn solid"
+                    disabled={pending || !gateOk}
+                    onClick={onRematch}
+                  >
+                    {pending ? '匹配中…' : '重新匹配'}
+                  </button>
                 </div>
                 {suggestions.length > 1 && (
                   <div className="version-row" style={{ marginTop: 10 }}>

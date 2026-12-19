@@ -28,6 +28,9 @@ dependencies = [
     "sqlalchemy>=2.1.10",
     "sse-starlette>=3.7.1",
     "uvicorn[standard]>=0.56.0",
+    # Optional scan OCR (Windows Media.Ocr); digital PDF uses PyMuPDF text layer
+    "pillow>=10.0.0",
+    "winocr>=0.0.15; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -37,9 +40,8 @@ rag = [
 headroom = [
     "transformers>=4.40.0",
 ]
+# Compat alias: light OCR (winocr on Windows).
 ocr = [
-    "rapidocr-onnxruntime>=1.4.0",
-    "numpy>=1.26.0",
     "pillow>=10.0.0",
     "winocr>=0.0.15; sys_platform == 'win32'",
 ]

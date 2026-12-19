@@ -80,6 +80,7 @@ function buildMessages(
   const rounds = session.rounds || []
   const finished = session.status === 'finished'
 
+  // 对话中仅展示「提问 → 作答 → 下一题」；逐题评分/分析只在整场结束后复盘给出
   rounds.forEach((r) => {
     if (r.q) out.push({ id: `q-${r.index}`, role: 'agent', text: r.q, tts: true })
     if (r.a) {
@@ -88,16 +89,6 @@ function buildMessages(
         role: 'user',
         text: r.a,
         audioUrl: voiceAudio[`a-${r.index}`] || voiceAudio[`pending-${r.index}`],
-      })
-    }
-    if (r.scores && r.a) {
-      const s = r.scores
-      out.push({
-        id: `s-${r.index}`,
-        role: 'system',
-        text: `反馈：准确 ${s.accuracy} · 结构 ${s.structure} · 深度 ${s.depth} · 表达 ${s.expression}${
-          r.advice ? `。${r.advice}` : ''
-        }`,
       })
     }
   })
@@ -297,16 +288,10 @@ export function InterviewPage() {
           audioUrl: pendingAudioUrl || undefined,
         })
       }
-      if (answerMut.isPending && !finished) {
-        base.push({
-          id: 'pending-think',
-          role: 'system',
-          text: '面试官正在根据你的回答思考下一题…',
-        })
-      }
+      // 等待下一题时不插系统气泡，避免「进行中/分析中」打断面试节奏
     }
     return base
-  }, [session, pendingText, pendingAudioUrl, voiceAudio, answerMut.isPending, finished])
+  }, [session, pendingText, pendingAudioUrl, voiceAudio, finished])
 
   function releaseMediaStream() {
     mediaStreamRef.current?.getTracks().forEach((t) => t.stop())
@@ -626,7 +611,11 @@ export function InterviewPage() {
         <section className="panel ai-interview-panel">
           <div className="row-between ai-interview-toolbar">
             <span className="muted">
-              {finished ? '本轮已结束' : answerMut.isPending ? '面试官思考中…' : '进行中'}
+              {finished
+                ? '本轮已结束 · 下方为复盘'
+                : answerMut.isPending
+                  ? '请稍候，正在出下一题…'
+                  : `第 ${(session.current_index ?? 0) + 1} 题`}
             </span>
             <div className="match-result-actions">
               {!finished && (
