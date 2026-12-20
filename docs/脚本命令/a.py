@@ -1,5 +1,5 @@
 '''
-cd d:\Appinstall\task\offer_line
+cd <你的路径>\OfferPilot
 docker compose up -d
 
 cd backend
