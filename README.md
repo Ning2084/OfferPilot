@@ -62,18 +62,14 @@ npm run dev -- --host 127.0.0.1 --port 5173
 - 配置文件：`backend\.env`（可从 `backend\.env.example` 复制）
 - 填写 `DEEPSEEK_API_KEY` 后重启后端即可启用 DeepSeek；不填则规则降级
 - RAG：全平台默认 Chroma；Windows 推荐 `CHROMA_HTTP_URL=http://127.0.0.1:8000`（compose 服务 `chroma`）；逃生：`OP_DISABLE_CHROMADB=1`
-- 说明：`docs/ops/api-keys.md`
+- Key 说明见 `backend/.env.example`
 
 ## 文档
 
 - 协作规范：`AGENTS.md`
-- 技术栈与 LangGraph：`技术栈.md`
+- 开发 SOP：`OfferPilot_Development_SOP.md`
+- 架构 SOP：`OfferPilot_项目架构设计SOP.md`
 - 模块规格：`docs/modules/*/SPEC.md`
-- SOP 原义对照：`docs/SOP实现对照.md`
-- 主线 Demo：`docs/ops/demo-mainline.md`
-- 画像验收：`docs/ops/profile-acceptance.md`
-- 故障演练：`docs/ops/fault-drill.md`
-- 细则修订：`docs/ops/sop-revision-log.md`
 
 ## 评测（默认即验收）
 
