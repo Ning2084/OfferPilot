@@ -46,7 +46,8 @@ def main() -> None:
     )["access_token"]
     print("REGISTER_OK")
 
-    pdf = Path(r"d:\Appinstall\task\offer_line\data\raw\smoke_resume.pdf")
+    repo_root = Path(__file__).resolve().parents[2]
+    pdf = repo_root / "data" / "raw" / "smoke_resume.pdf"
     if not pdf.exists():
         raise SystemExit("missing smoke pdf, run resume smoke first")
     upload = req("POST", "/api/resume/upload", token=token, form_file=str(pdf))

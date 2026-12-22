@@ -53,7 +53,8 @@ def main() -> None:
     me = req("GET", "/api/auth/me", token=token)
     print("ME_OK", me["username"])
 
-    pdf = Path(r"d:\Appinstall\task\offer_line\data\raw\smoke_resume.pdf")
+    repo_root = Path(__file__).resolve().parents[2]
+    pdf = repo_root / "data" / "raw" / "smoke_resume.pdf"
     upload = req("POST", "/api/resume/upload", token=token, form_file=str(pdf))
     print(
         "UPLOAD_OK",

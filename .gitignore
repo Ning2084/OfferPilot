@@ -18,3 +18,10 @@ data/eval/reports/
 Untitled
 
 .git.sha256.bak/
+
+# Local / self-view docs (not published to GitHub)
+技术栈.md
+docs/SOP实现对照.md
+cankao/
+docs/proposals/
+docs/ops/
