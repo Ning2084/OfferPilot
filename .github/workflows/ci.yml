@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: Sync deps
+        run: uv sync --extra eval
+      - name: Eval CI gate (SOP hard · four RAG + graph agent)
+        env:
+          OP_ALLOW_MEMORY_CHECKPOINTER: "1"
+          OP_EVAL_STRICT: "1"
+          OP_EVAL_ARM_C_MODE: "graph"
+          OP_EVAL_MAX_NORMAL: "10"
+          OP_EVAL_GRAPH_TIMEOUT_SEC: "240"
+        run: uv run python scripts/ci_eval_gate.py
+
+  quality:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: Sync deps
+        run: uv sync --extra eval
+      - name: Ruff
+        run: uv run ruff check src scripts tests
+      - name: Mypy (memory)
+        run: uv run mypy --follow-imports=skip --ignore-missing-imports src/offerpilot/memory
+      - name: Pytest
+        env:
+          OP_ALLOW_MEMORY_CHECKPOINTER: "1"
+        run: uv run pytest -q
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build

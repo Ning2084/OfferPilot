@@ -25,6 +25,10 @@ export type ResumeListItem = {
   version: number
   created_at: string
   name?: string | null
+  label?: string
+  original_filename?: string | null
+  age?: number | null
+  education_summary?: string | null
   parse_warning_count: number
   issue_count: number
 }
@@ -47,7 +51,15 @@ export type UploadResponse = {
   diagnosis: Diagnosis
 }
 
+export type ProfileMemory = {
+  kind: string
+  label: string
+  text: string
+  ts?: string | null
+}
+
 export type Profile = {
   payload: Record<string, unknown>
   summary: string
+  memories?: ProfileMemory[]
 }

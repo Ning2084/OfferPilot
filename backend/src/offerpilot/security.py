@@ -37,19 +37,31 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> User:
-    if credentials is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录")
+    if credentials is None or not (credentials.credentials or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "E_AUTH", "message": "未登录"},
+        )
     settings = get_settings()
     try:
         payload = jwt.decode(credentials.credentials, settings.secret_key, algorithms=[ALGORITHM])
         user_id = payload.get("sub")
         if not user_id:
-            raise HTTPException(status_code=401, detail="无效令牌")
-        uid = UUID(user_id)
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "E_AUTH", "message": "无效令牌"},
+            )
+        uid = UUID(str(user_id))
     except (JWTError, ValueError) as exc:
-        raise HTTPException(status_code=401, detail="无效令牌") from exc
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "E_AUTH", "message": "无效令牌，请重新登录"},
+        ) from exc
 
     user = db.get(User, uid)
     if not user:
-        raise HTTPException(status_code=401, detail="用户不存在")
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "E_AUTH", "message": "用户不存在，请重新登录"},
+        )
     return user

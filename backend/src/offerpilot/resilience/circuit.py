@@ -30,16 +30,21 @@ class CircuitBreaker:
     def state(self, tool: str) -> CircuitState:
         now = time.time()
         open_until = self._get_open_until(tool)
-        if open_until and now < open_until:
+        if open_until is None:
+            return "closed"
+        if now < open_until:
             return "open"
-        if open_until and now >= open_until:
-            return "half_open"
-        return "closed"
+        return "half_open"
 
     def allow(self, tool: str) -> bool:
         st = self.state(tool)
         if st == "open":
             return False
+        if st == "half_open":
+            # SOP: 半开放仅放行 1 个探测请求
+            if self._probe_taken(tool):
+                return False
+            self._mark_probe(tool)
         return True
 
     def record_success(self, tool: str) -> None:
@@ -79,20 +84,48 @@ class CircuitBreaker:
         return self._open_until.get(tool)
 
     def _set_open_until(self, tool: str, until: float) -> None:
+        # reset half-open probe so next open→half_open cycle gets one new probe
         if self._use_redis and self._redis is not None:
             self._redis.setex(
                 f"{self._key(tool)}:open",
                 self.settings.circuit_open_sec,
                 str(until),
             )
+            self._redis.delete(self._probe_key(tool))
         else:
             self._open_until[tool] = until
+            self._open_until.pop(f"{tool}:probe", None)
+
+    def _probe_key(self, tool: str) -> str:
+        return f"{self._key(tool)}:probe"
+
+    def _probe_taken(self, tool: str) -> bool:
+        if self._use_redis and self._redis is not None:
+            return bool(self._redis.get(self._probe_key(tool)))
+        return bool(self._open_until.get(f"{tool}:probe"))
+
+    def _mark_probe(self, tool: str) -> None:
+        if self._use_redis and self._redis is not None:
+            self._redis.setex(self._probe_key(tool), self.settings.circuit_open_sec, "1")
+        else:
+            self._open_until[f"{tool}:probe"] = time.time()
 
     def _clear(self, tool: str) -> None:
         if self._use_redis and self._redis is not None:
-            self._redis.delete(self._key(tool), f"{self._key(tool)}:open")
+            self._redis.delete(self._key(tool), f"{self._key(tool)}:open", self._probe_key(tool))
         self._memory.pop(tool, None)
         self._open_until.pop(tool, None)
+        self._open_until.pop(f"{tool}:probe", None)
+
+    def snapshot(self, tool: str) -> dict:
+        return {
+            "tool": tool,
+            "state": self.state(tool),
+            "backend": "redis" if self._use_redis else "memory",
+            "fail_threshold": self.settings.circuit_fail_threshold,
+            "window_sec": self.settings.circuit_window_sec,
+            "open_sec": self.settings.circuit_open_sec,
+        }
 
 
 circuit_breaker = CircuitBreaker("tools")
